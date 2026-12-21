@@ -1,15 +1,48 @@
 import { DurableObject } from "cloudflare:workers";
 
+const MAX_HOSTS = 256;
+const MAX_WAITING = 64;
+const MAX_TUNNELS = 64;
+const MAX_FRAME_BYTES = 2 * 1024 * 1024; // 2 MiB hard frame ceiling
+const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 min idle tunnel timeout
+
 /**
- * Zero-knowledge WebSocket relay hub for Orbidesk.
- * Only registers 9-digit Peer IDs and blindly forwards opaque Noise_XX encrypted binary frames.
- * Never logs, inspects, or decrypts payload contents.
+ * Constant-time string comparison to avoid timing leaks on RELAY_TOKEN checks.
+ */
+function safeEqual(a, b) {
+  const enc = new TextEncoder();
+  const ab = enc.encode(String(a || ""));
+  const bb = enc.encode(String(b || ""));
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
+/**
+ * Hardened zero-knowledge WebSocket relay hub for Orbidesk.
+ * - Registers 9-digit Peer IDs with same-IP hijack protection.
+ * - Supports optional shared secret (`RELAY_TOKEN` Worker secret).
+ * - Enforces hard connection, frame-size, and idle-timeout limits.
+ * - Never logs, inspects, or decrypts binary Noise_XX payload contents.
  */
 export class OrbideskRelayHub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.hosts = new Map();   // compact PeerId -> WebSocket
+    this.env = env;
+    this.hosts = new Map();   // compact PeerId -> { ws, ip }
     this.waiting = new Map(); // session token -> { ws, timer }
+    this.activeTunnels = 0;
+  }
+
+  checkAuth(request, url) {
+    const expected = this.env && this.env.RELAY_TOKEN;
+    if (!expected) return true;
+    const provided =
+      request.headers.get("X-Relay-Token") ||
+      url.searchParams.get("key") ||
+      "";
+    return safeEqual(provided, expected);
   }
 
   async fetch(request) {
@@ -22,12 +55,22 @@ export class OrbideskRelayHub extends DurableObject {
           ok: true,
           service: "orbidesk-relay",
           mode: "zero-knowledge-ws",
-          online_hosts: this.hosts.size,
+          auth_required: Boolean(this.env && this.env.RELAY_TOKEN),
+          limits: {
+            max_hosts: MAX_HOSTS,
+            max_tunnels: MAX_TUNNELS,
+            max_frame_bytes: MAX_FRAME_BYTES,
+          },
         });
       }
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
 
+    if (!this.checkAuth(request, url)) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+
+    const clientIp = request.headers.get("CF-Connecting-IP") || "unknown";
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();
@@ -40,14 +83,25 @@ export class OrbideskRelayHub extends DurableObject {
         return new Response(null, { status: 101, webSocket: client });
       }
       const prev = this.hosts.get(peerId);
-      if (prev && prev !== server) {
-        try { prev.close(1000, "replaced"); } catch {}
+      if (prev && prev.ws !== server) {
+        if (prev.ip !== clientIp) {
+          server.send(JSON.stringify({ type: "error", message: "peer_id already active" }));
+          server.close(1008, "peer_id already active");
+          return new Response(null, { status: 101, webSocket: client });
+        }
+        try { prev.ws.close(1000, "replaced"); } catch {}
+      } else if (!prev && this.hosts.size >= MAX_HOSTS) {
+        server.send(JSON.stringify({ type: "error", message: "relay host capacity reached" }));
+        server.close(1013, "capacity reached");
+        return new Response(null, { status: 101, webSocket: client });
       }
-      this.hosts.set(peerId, server);
+
+      this.hosts.set(peerId, { ws: server, ip: clientIp });
       server.send(JSON.stringify({ type: "registered", peer_id: peerId }));
 
       const cleanup = () => {
-        if (this.hosts.get(peerId) === server) {
+        const cur = this.hosts.get(peerId);
+        if (cur && cur.ws === server) {
           this.hosts.delete(peerId);
         }
       };
@@ -62,9 +116,14 @@ export class OrbideskRelayHub extends DurableObject {
     }
 
     if (path === "/ws/client") {
+      if (this.waiting.size >= MAX_WAITING || this.activeTunnels >= MAX_TUNNELS) {
+        server.send(JSON.stringify({ type: "error", message: "relay busy, try again" }));
+        server.close(1013, "relay busy");
+        return new Response(null, { status: 101, webSocket: client });
+      }
       const target = (url.searchParams.get("target") || "").replace(/\D/g, "");
-      const hostWs = this.hosts.get(target);
-      if (!hostWs || target.length !== 9) {
+      const hostEntry = this.hosts.get(target);
+      if (!hostEntry || target.length !== 9) {
         server.send(JSON.stringify({ type: "error", message: `peer ${target} is offline` }));
         server.close(1000, "peer offline");
         return new Response(null, { status: 101, webSocket: client });
@@ -92,7 +151,7 @@ export class OrbideskRelayHub extends DurableObject {
       });
 
       try {
-        hostWs.send(JSON.stringify({ type: "incoming", token }));
+        hostEntry.ws.send(JSON.stringify({ type: "incoming", token }));
       } catch {
         clearTimeout(timer);
         this.waiting.delete(token);
@@ -111,33 +170,59 @@ export class OrbideskRelayHub extends DurableObject {
         server.close(1000, "invalid token");
         return new Response(null, { status: 101, webSocket: client });
       }
+      if (this.activeTunnels >= MAX_TUNNELS) {
+        clearTimeout(entry.timer);
+        this.waiting.delete(token);
+        try { entry.ws.close(1013, "relay busy"); } catch {}
+        server.close(1013, "relay busy");
+        return new Response(null, { status: 101, webSocket: client });
+      }
+
       clearTimeout(entry.timer);
       this.waiting.delete(token);
       const clientWs = entry.ws;
+      this.activeTunnels += 1;
 
       let closed = false;
-      const closeBoth = () => {
+      let idleTimer = null;
+      const closeBoth = (code = 1000, reason = "tunnel closed") => {
         if (closed) return;
         closed = true;
-        try { clientWs.close(1000, "tunnel closed"); } catch {}
-        try { server.close(1000, "tunnel closed"); } catch {}
+        if (idleTimer) clearTimeout(idleTimer);
+        this.activeTunnels = Math.max(0, this.activeTunnels - 1);
+        try { clientWs.close(code, reason); } catch {}
+        try { server.close(code, reason); } catch {}
+      };
+      const bumpIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => closeBoth(1000, "idle timeout"), IDLE_TIMEOUT_MS);
+      };
+      bumpIdle();
+
+      const forward = (dst, ev) => {
+        if (closed) return;
+        const size =
+          typeof ev.data === "string"
+            ? ev.data.length
+            : ev.data instanceof ArrayBuffer
+              ? ev.data.byteLength
+              : 0;
+        if (size > MAX_FRAME_BYTES) {
+          closeBoth(1009, "frame too large");
+          return;
+        }
+        bumpIdle();
+        try { dst.send(ev.data); } catch { closeBoth(); }
       };
 
       // Blind bidirectional forwarding of opaque E2EE frames
-      clientWs.addEventListener("message", (ev) => {
-        if (closed) return;
-        try { server.send(ev.data); } catch { closeBoth(); }
-      });
-      server.addEventListener("message", (ev) => {
-        if (closed) return;
-        try { clientWs.send(ev.data); } catch { closeBoth(); }
-      });
-      clientWs.addEventListener("close", closeBoth);
-      clientWs.addEventListener("error", closeBoth);
-      server.addEventListener("close", closeBoth);
-      server.addEventListener("error", closeBoth);
+      clientWs.addEventListener("message", (ev) => forward(server, ev));
+      server.addEventListener("message", (ev) => forward(clientWs, ev));
+      clientWs.addEventListener("close", () => closeBoth());
+      clientWs.addEventListener("error", () => closeBoth());
+      server.addEventListener("close", () => closeBoth());
+      server.addEventListener("error", () => closeBoth());
 
-      // Signal both peers that opaque encrypted streaming begins immediately
       try {
         clientWs.send(JSON.stringify({ type: "ready" }));
         server.send(JSON.stringify({ type: "ready" }));
@@ -160,6 +245,7 @@ export default {
         ok: true,
         service: "orbidesk-relay",
         mode: "zero-knowledge-ws",
+        auth_required: Boolean(env && env.RELAY_TOKEN),
       });
     }
     const id = env.RELAY_HUB.idFromName("global-hub");

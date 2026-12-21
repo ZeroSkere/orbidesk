@@ -69,7 +69,22 @@ Orbidesk was designed and audited around **end-to-end encryption (E2EE)**, **def
 
 ---
 
-## 6. Known Limitations & Next Hardening Steps
+## 6. Cloudflare Workers Relay Security & Account Risk Assessment (`workers/orbidesk-relay`)
+
+Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords, or Cloudflare account credentials**, because:
+- All traffic is encrypted end-to-end with `Noise_XX_25519_ChaChaPoly_BLAKE2s` + Ed25519 identity binding + visual SAS anti-MITM. The Worker only sees opaque ciphertext and never stores keys or session payloads.
+- The Worker has zero access to your Cloudflare API tokens, billing data, or other Workers/zones.
+
+**The realistic risk of leaving a public relay without authentication is quota/DoS abuse** (random callers consuming your Workers/Durable Objects request or bandwidth quota, or attempting Peer-ID collisions). To mitigate this in `v0.2.0`, `OrbideskRelayHub` enforces:
+- `MAX_HOSTS = 256`, `MAX_WAITING = 64`, `MAX_TUNNELS = 64`
+- `MAX_FRAME_BYTES = 2 MiB` (oversized frames immediately drop the tunnel)
+- `IDLE_TIMEOUT_MS = 10 min` (abandoned tunnels close automatically)
+- **Same-IP Peer-ID Hijack Protection:** rejects replacing an active `peer_id` from a different `CF-Connecting-IP`
+- **Optional `RELAY_TOKEN` Gate:** run `npx wrangler secret put RELAY_TOKEN` and enter the same secret in **Security → Relay Access Token** to reject all unauthenticated callers with HTTP `401` before WebSocket upgrade.
+
+---
+
+## 7. Known Limitations & Next Hardening Steps
 
 1. **Pure-Rust TCP Transport:** Uses `TCP_NODELAY` + `Noise_XX` instead of QUIC (`quinn`/`ring`) to build cleanly on toolchains without external C/ASM/LLVM assemblers. Adding optional QUIC transport behind a Cargo feature flag is straightforward in environments with full MSVC/LLVM tooling.
 2. **Dependency Advisory Scanning:** Install `cargo-audit` and `cargo-deny` locally (or run the included GitHub Actions `security-audit` job) before publishing public releases to verify zero upstream RustSec advisories.

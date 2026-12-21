@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/version-v0.1.1-6489F5" alt="v0.1.1">
+  <img src="https://img.shields.io/badge/version-v0.2.0-6489F5" alt="v0.2.0">
   <img src="https://img.shields.io/badge/Rust-100%25%20Native-F97316?logo=rust&logoColor=white" alt="Rust Native">
   <img src="https://img.shields.io/badge/E2EE-Noise__XX-3FB979" alt="E2EE Noise_XX">
   <img src="https://img.shields.io/badge/Relay-Cloudflare%20Workers%20%2B%20Docker-181C22" alt="Cloudflare Workers + Docker Relay">
@@ -20,22 +20,68 @@
 
 Part of the [**Orbiter Ecosystem**](https://github.com/ZeroSkere/orbiter) (alongside [**Orbiter**](https://github.com/ZeroSkere/orbiter) and [**Orbiter Harness**](https://github.com/ZeroSkere/orbiter-harness)).
 
-- **Fast & Native:** Pure Rust + Windows DXGI Desktop Duplication (with GDI fallback) + hybrid **Crisp Text (LZ4 dirty tiles)** / **Adaptive JPEG** encoder + WebView2 desktop UI (zero Electron).
+- **Fast & Native:** Pure Rust + Windows DXGI Desktop Duplication (GDI fallback) + hybrid **Crisp Text (LZ4 dirty tiles)** / **Adaptive JPEG** encoder + WebView2 desktop UI (zero Electron).
+- **Autostart, System Tray & Wake-on-LAN:** Launch minimized to the tray (`--background`), toggle **Start on boot** directly in **Security**, and power on sleeping LAN PCs via 1-click **Wake-on-LAN** (`orbidesk wake <MAC>` or MCP `orbidesk_wake`).
 - **Secure by Design:** Deterministic 9-digit Peer IDs from **Ed25519**, mutual-authenticated **Noise_XX_25519_ChaChaPoly_BLAKE2s** E2EE over `TCP_NODELAY` or **zero-knowledge `wss://` relay**, **SAS** anti-MITM verification, **TOFU** key pinning, **Argon2id** unattended access, OS Credential Vault storage, and instant **`Esc × 2` kill-switch**.
-- **Works Out of the Box Across the Internet:** Preconfigured with a zero-knowledge Cloudflare Workers + Durable Objects relay (`wss://orbidesk-relay.carlosdhc03.workers.dev`), or self-host your own via Docker or Cloudflare Workers.
-- **Orbiter Remote Browser Bridge:** Optional, default-deny remote browser control compatible with the **Orbiter Chrome Extension** (`dom_map`, `dom_click`, `dom_type`, `read_page`, `navigate`) and read-only loopback CDP, with domain allowlists and automatic password/vault redaction.
-- **MCP Server Included:** Run `orbidesk mcp` to control remote machines and approved remote browsers directly from Antigravity or Orbiter Harness.
+- **Orbiter Remote Browser Bridge:** Optional, default-deny remote browser control compatible with the **Orbiter Chrome Extension** and read-only loopback CDP, with domain allowlists and automatic password/vault redaction.
+- **MCP Server Included:** Run `orbidesk mcp` to expose **10 MCP tools** (including `orbidesk_wake` and remote browser actions) to Antigravity or Orbiter Harness.
 
-## One-Line Installation
+## Install & Run by OS
 
 ### Windows (PowerShell)
 ```powershell
+# One-line install (adds orbidesk, orbidesk-relay & Desktop shortcut)
 irm https://raw.githubusercontent.com/ZeroSkere/orbidesk/main/install.ps1 | iex
+
+# Launch minimized to System Tray
+orbidesk --background
+
+# Power on a sleeping PC on LAN (Wake-on-LAN)
+orbidesk wake AA:BB:CC:DD:EE:FF
 ```
 
-### Linux / macOS (relay via Cargo)
+### Linux (Debian/Ubuntu / Arch / Fedora)
 ```sh
+# Install relay only
 curl -fsSL https://raw.githubusercontent.com/ZeroSkere/orbidesk/main/install.sh | sh
+
+# Install relay + orbidesk CLI/MCP (requires libwebkit2gtk-4.1-dev libgtk-3-dev for UI)
+curl -fsSL https://raw.githubusercontent.com/ZeroSkere/orbidesk/main/install.sh | sh -s -- --all
+
+# Run headless host / Wake-on-LAN / MCP
+orbidesk host --relay wss://orbidesk-relay.carlosdhc03.workers.dev
+orbidesk wake AA:BB:CC:DD:EE:FF
+orbidesk mcp
+
+# Optional systemd user service for autostart
+mkdir -p ~/.config/systemd/user
+cat <<EOF > ~/.config/systemd/user/orbidesk-host.service
+[Unit]
+Description=Orbidesk E2EE Host
+After=network-online.target
+
+[Service]
+ExecStart=%h/.cargo/bin/orbidesk host
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user enable --now orbidesk-host.service
+```
+
+### macOS (Apple Silicon / Intel)
+```sh
+# Install Xcode CLI tools if missing
+xcode-select --install
+
+# Install relay (or add -s -- --all for orbidesk CLI/MCP)
+curl -fsSL https://raw.githubusercontent.com/ZeroSkere/orbidesk/main/install.sh | sh
+
+# Run relay or host / Wake-on-LAN / MCP
+orbidesk-relay --bind 0.0.0.0:21116
+orbidesk wake AA:BB:CC:DD:EE:FF --broadcast 192.168.1.255
+orbidesk mcp
 ```
 
 ## Self-Host the Zero-Knowledge Relay
@@ -50,28 +96,16 @@ Or with Compose:
 docker compose up -d --build
 ```
 
-### Cloudflare Workers (`wss://`)
-Deploy [`workers/orbidesk-relay`](workers/orbidesk-relay) with Wrangler:
+### Cloudflare Workers (`wss://`) — Recommended & Hardened
+Deploy your own private instance from [`workers/orbidesk-relay`](workers/orbidesk-relay):
 ```sh
 cd workers/orbidesk-relay
 npx wrangler deploy
+
+# Strongly recommended: lock your Worker with a shared secret
+npx wrangler secret put RELAY_TOKEN
 ```
-
-## CLI Modes
-
-- `orbidesk` — Launch native desktop UI + host listener + hardened local API (detaches console automatically).
-- `orbidesk host [--relay wss://... | host:port]` — Headless host daemon.
-- `orbidesk connect <peer-id-or-host:port> [--view-only] [--browser]` — CLI quick-connect.
-- `orbidesk mcp` — JSON-RPC 2.0 stdio MCP server for Antigravity / Orbiter Harness.
-
-## Build from Source
-
-```powershell
-pnpm --dir frontend install
-pnpm --dir frontend run build
-cargo build --release --workspace
-.\scripts\package-windows.ps1
-```
+Then paste the same secret in **Security → Relay Access Token** inside Orbidesk.
 
 ## Security & Architecture
 

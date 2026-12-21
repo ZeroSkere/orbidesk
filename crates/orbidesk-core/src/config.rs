@@ -13,11 +13,17 @@ pub struct SavedPeer {
     pub peer_id: PeerId,
     pub alias: String,
     pub addr: Option<String>,
+    #[serde(default)]
+    pub mac_addr: Option<String>,
     pub favorite: bool,
     pub trusted_fingerprint: Option<String>,
     pub last_connected_ms: Option<u128>,
     #[serde(default)]
     pub default_browser: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +32,10 @@ pub struct AppConfig {
     pub host_port: u16,
     pub allow_incoming: bool,
     pub relay_addr: Option<String>,
+    #[serde(default)]
+    pub relay_token: Option<String>,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
     pub unattended_enabled: bool,
     /// Argon2id PHC hash stored separately in OS KeyStore when possible;
     /// kept empty on disk if OS KeyStore succeeds.
@@ -52,6 +62,8 @@ impl Default for AppConfig {
             host_port: orbidesk_net::DEFAULT_HOST_PORT,
             allow_incoming: true,
             relay_addr: Some(DEFAULT_RELAY_URL.into()),
+            relay_token: None,
+            minimize_to_tray: true,
             unattended_enabled: false,
             unattended_hash_fallback: None,
             cdp_port: None,

@@ -119,6 +119,18 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "orbidesk_wake",
+            "description": "Broadcast a Wake-on-LAN Magic Packet to power on a sleeping machine on the local network.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["mac"],
+                "properties": {
+                    "mac": { "type": "string" },
+                    "broadcast": { "type": "string" }
+                }
+            }
+        },
+        {
             "name": "orbidesk_disconnect",
             "description": "Disconnect an active Orbidesk session immediately.",
             "inputSchema": {
@@ -217,6 +229,15 @@ async fn dispatch(core: &OrbideskCore, name: &str, args: Value) -> Result<Value>
                 .connect_to(target, default_requested_permissions(with_browser, view_only), pw)
                 .await?;
             Ok(serde_json::to_value(snap)?)
+        }
+        "orbidesk_wake" => {
+            let mac = args
+                .get("mac")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing mac"))?;
+            let broadcast = args.get("broadcast").and_then(|v| v.as_str());
+            let msg = core.wake_peer(mac, broadcast).await?;
+            Ok(json!({ "ok": true, "message": msg }))
         }
         "orbidesk_disconnect" => {
             let sid = args

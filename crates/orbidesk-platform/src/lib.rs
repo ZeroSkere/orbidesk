@@ -3,7 +3,9 @@
 //! This is the ONLY crate in the workspace permitted to call `unsafe` OS FFI APIs.
 //! Every `unsafe` block must document its safety invariants with a `// SAFETY:` comment.
 
+pub mod autostart;
 pub mod keystore;
+pub mod tray;
 
 #[cfg(windows)]
 pub mod windows_impl;
@@ -75,6 +77,55 @@ pub fn fast_frame_hash(bgra: &[u8]) -> u64 {
         i += step;
     }
     h
+}
+
+/// Detect the primary active network interface MAC address (`AA:BB:CC:DD:EE:FF`)
+/// for Wake-on-LAN advertising on the LAN.
+pub fn detect_primary_mac() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("getmac")
+            .args(["/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let first = line.split(',').next()?.trim().trim_matches('"');
+            let normalized = first.replace('-', ":").to_ascii_uppercase();
+            if normalized.len() == 17
+                && normalized != "00:00:00:00:00:00"
+                && normalized.split(':').count() == 6
+                && normalized
+                    .split(':')
+                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Some(normalized);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "lo" || name.starts_with("docker") || name.starts_with("veth") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join("address")) {
+                let mac = raw.trim().to_ascii_uppercase();
+                if mac.len() == 17 && mac != "00:00:00:00:00:00" {
+                    return Some(mac);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Shared handle that signals when the user triggers the local Esc x 2 kill-switch.

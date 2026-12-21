@@ -17,6 +17,8 @@ pub struct LanBeacon {
     pub display_name: String,
     pub host_port: u16,
     pub pubkey_fp: String,
+    #[serde(default)]
+    pub mac_addr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +27,8 @@ pub struct DiscoveredPeer {
     pub display_name: String,
     pub addr: SocketAddr,
     pub pubkey_fp: String,
+    #[serde(default)]
+    pub mac_addr: Option<String>,
     pub age_secs: u64,
 }
 
@@ -46,6 +50,7 @@ impl LanRegistry {
             display_name: beacon.display_name,
             addr,
             pubkey_fp: beacon.pubkey_fp,
+            mac_addr: beacon.mac_addr,
             age_secs: 0,
         };
         if let Ok(mut map) = self.inner.lock() {

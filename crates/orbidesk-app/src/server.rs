@@ -42,7 +42,9 @@ pub fn build_router(state: ServerState) -> Router {
     let api = Router::new()
         .route("/api/status", get(api_status))
         .route("/api/connect", post(api_connect))
+        .route("/api/wake", post(api_wake))
         .route("/api/peers/:id", delete(api_delete_peer))
+        .route("/api/peers/:id/mac", post(api_set_peer_mac))
         .route("/api/sessions/:id/disconnect", post(api_disconnect))
         .route("/api/sessions/:id/approve", post(api_approve))
         .route("/api/sessions/:id/permissions", post(api_update_permissions))
@@ -180,10 +182,14 @@ async fn api_status(State(state): State<ServerState>) -> Json<Value> {
         "peer_id": state.core.peer_id(),
         "display_name": cfg.display_name,
         "pubkey_fingerprint": state.core.pubkey_fingerprint(),
+        "local_mac": orbidesk_platform::detect_primary_mac(),
         "host_listening": state.core.is_host_listening().await,
         "host_port": state.core.host_port().await,
         "allow_incoming": cfg.allow_incoming,
+        "start_on_boot": orbidesk_platform::autostart::is_autostart_enabled(),
+        "minimize_to_tray": cfg.minimize_to_tray,
         "relay_addr": cfg.relay_addr,
+        "has_relay_token": cfg.relay_token.as_deref().is_some_and(|s| !s.is_empty()),
         "unattended_enabled": cfg.unattended_enabled,
         "cdp_port": cfg.cdp_port,
         "allow_browser_by_default": cfg.allow_browser_by_default,
@@ -193,6 +199,46 @@ async fn api_status(State(state): State<ServerState>) -> Json<Value> {
         "lan_peers": state.core.list_lan_peers().await,
         "sessions": state.core.list_sessions().await,
     }))
+}
+
+#[derive(Deserialize)]
+struct WakeBody {
+    mac: String,
+    #[serde(default)]
+    broadcast: Option<String>,
+}
+
+async fn api_wake(
+    State(state): State<ServerState>,
+    Json(body): Json<WakeBody>,
+) -> Response {
+    match state
+        .core
+        .wake_peer(&body.mac, body.broadcast.as_deref())
+        .await
+    {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PeerMacBody {
+    mac_addr: Option<String>,
+}
+
+async fn api_set_peer_mac(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<PeerMacBody>,
+) -> Response {
+    let mut cfg = state.core.config.write().await;
+    if let Some(peer) = cfg.saved_peers.iter_mut().find(|p| p.id == id) {
+        peer.mac_addr = body.mac_addr.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let _ = save_config(&cfg);
+        return Json(json!({ "ok": true })).into_response();
+    }
+    (StatusCode::NOT_FOUND, "peer not found").into_response()
 }
 
 #[derive(Deserialize)]
@@ -377,7 +423,13 @@ struct SecuritySettingsBody {
     #[serde(default)]
     allow_incoming: Option<bool>,
     #[serde(default)]
+    start_on_boot: Option<bool>,
+    #[serde(default)]
+    minimize_to_tray: Option<bool>,
+    #[serde(default)]
     relay_addr: Option<Option<String>>,
+    #[serde(default)]
+    relay_token: Option<Option<String>>,
     #[serde(default)]
     cdp_port: Option<Option<u16>>,
     #[serde(default)]
@@ -390,12 +442,23 @@ async fn api_security_settings(
     State(state): State<ServerState>,
     Json(body): Json<SecuritySettingsBody>,
 ) -> Response {
+    if let Some(enabled) = body.start_on_boot {
+        if let Err(e) = orbidesk_platform::autostart::set_autostart(enabled) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+    }
     let mut cfg = state.core.config.write().await;
     if let Some(v) = body.allow_incoming {
         cfg.allow_incoming = v;
     }
+    if let Some(v) = body.minimize_to_tray {
+        cfg.minimize_to_tray = v;
+    }
     if let Some(v) = body.relay_addr {
         cfg.relay_addr = v;
+    }
+    if let Some(v) = body.relay_token {
+        cfg.relay_token = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     }
     if let Some(v) = body.cdp_port {
         cfg.cdp_port = v;

@@ -10,6 +10,9 @@ interface SecurityViewProps {
 
 export function SecurityView({ status, onRefresh }: SecurityViewProps) {
   const [relay, setRelay] = useState(status.relay_addr ?? "");
+  const [relayToken, setRelayToken] = useState("");
+  const [startOnBoot, setStartOnBoot] = useState(status.start_on_boot);
+  const [minimizeToTray, setMinimizeToTray] = useState(status.minimize_to_tray);
   const [password, setPassword] = useState("");
   const [cdpPort, setCdpPort] = useState(status.cdp_port ? String(status.cdp_port) : "");
   const [domains, setDomains] = useState(status.browser_allowed_domains.join(", "));
@@ -18,20 +21,27 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
 
   const saveSettings = async () => {
     setMsg(null);
+    const payload: Record<string, unknown> = {
+      start_on_boot: startOnBoot,
+      minimize_to_tray: minimizeToTray,
+      relay_addr: relay.trim() || null,
+      cdp_port: cdpPort.trim() ? Number(cdpPort.trim()) : null,
+      allow_browser_by_default: allowBrowserDefault,
+      browser_allowed_domains: domains
+        .split(",")
+        .map((d) => d.trim())
+        .filter(Boolean),
+    };
+    if (relayToken.trim()) {
+      payload.relay_token = relayToken.trim();
+    }
     await apiFetch("/api/security/settings", {
       method: "POST",
-      body: JSON.stringify({
-        relay_addr: relay.trim() || null,
-        cdp_port: cdpPort.trim() ? Number(cdpPort.trim()) : null,
-        allow_browser_by_default: allowBrowserDefault,
-        browser_allowed_domains: domains
-          .split(",")
-          .map((d) => d.trim())
-          .filter(Boolean),
-      }),
+      body: JSON.stringify(payload),
     });
+    setRelayToken("");
     await onRefresh();
-    setMsg("Security settings saved.");
+    setMsg("Security & startup settings saved.");
   };
 
   const setUnattendedPassword = async (e: React.FormEvent) => {
@@ -122,6 +132,33 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
               placeholder="wss://orbidesk-relay.carlosdhc03.workers.dev or host:port"
               className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
             />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            Relay Access Token (optional, matches Worker secret RELAY_TOKEN)
+            <input
+              type="password"
+              value={relayToken}
+              onChange={(e) => setRelayToken(e.target.value)}
+              placeholder={status.has_relay_token ? "Configured (leave blank to keep)" : "Optional shared secret"}
+              autoComplete="off"
+              className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={startOnBoot}
+              onChange={(e) => setStartOnBoot(e.target.checked)}
+            />
+            Start Orbidesk automatically when OS starts (minimized to tray)
+          </label>
+          <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={minimizeToTray}
+              onChange={(e) => setMinimizeToTray(e.target.checked)}
+            />
+            Minimize to system tray when closing window
           </label>
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             Local Loopback CDP Port (optional, 127.0.0.1 only)

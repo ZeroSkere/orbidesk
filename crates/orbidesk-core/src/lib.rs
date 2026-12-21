@@ -190,6 +190,7 @@ impl OrbideskCore {
             display_name,
             host_port: actual_port,
             pubkey_fp: self.pubkey_fingerprint(),
+            mac_addr: orbidesk_platform::detect_primary_mac(),
         };
         let (_sd_tx, sd_rx) = watch::channel(false);
         let reg = self.lan_registry.clone();
@@ -222,7 +223,10 @@ impl OrbideskCore {
 
     async fn run_relay_supervisor_loop(&self) {
         loop {
-            let relay_opt = self.config.read().await.relay_addr.clone();
+            let (relay_opt, relay_tok) = {
+                let cfg = self.config.read().await;
+                (cfg.relay_addr.clone(), cfg.relay_token.clone())
+            };
             let Some(relay_str) = relay_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
@@ -232,20 +236,27 @@ impl OrbideskCore {
                 info!("Connecting host {} to WS relay {relay_str}", self.peer_id());
                 let c_for_tok = self.clone();
                 let r_for_tok = relay_str.clone();
-                let res = run_ws_host_signaling(&relay_str, &self.peer_id(), move |token| {
-                    let c = c_for_tok.clone();
-                    let base = r_for_tok.clone();
-                    tokio::spawn(async move {
-                        match join_ws_host_tunnel(&base, &token).await {
-                            Ok((r, w)) => {
-                                if let Err(e) = c.handle_incoming_stream(r, w, TransportMode::RelayE2ee).await {
-                                    warn!("WS relay host session ended: {e}");
+                let tok_for_join = relay_tok.clone();
+                let res = run_ws_host_signaling(
+                    &relay_str,
+                    &self.peer_id(),
+                    relay_tok.as_deref(),
+                    move |token| {
+                        let c = c_for_tok.clone();
+                        let base = r_for_tok.clone();
+                        let rtok = tok_for_join.clone();
+                        tokio::spawn(async move {
+                            match join_ws_host_tunnel(&base, &token, rtok.as_deref()).await {
+                                Ok((r, w)) => {
+                                    if let Err(e) = c.handle_incoming_stream(r, w, TransportMode::RelayE2ee).await {
+                                        warn!("WS relay host session ended: {e}");
+                                    }
                                 }
+                                Err(e) => warn!("WS relay host join failed: {e}"),
                             }
-                            Err(e) => warn!("WS relay host join failed: {e}"),
-                        }
-                    });
-                })
+                        });
+                    },
+                )
                 .await;
                 if let Err(e) = res {
                     tracing::debug!("WS relay {relay_str} disconnected: {e}");
@@ -781,18 +792,19 @@ impl OrbideskCore {
                 self.finish_client_handshake(stream, requested, auth_proof).await?
             }
             (_, None) => {
-                let relay_str = self
-                    .config
-                    .read()
-                    .await
-                    .relay_addr
-                    .clone()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("peer not found on LAN and no relay server configured"))?;
+                let (relay_str, relay_tok) = {
+                    let cfg = self.config.read().await;
+                    let r = cfg
+                        .relay_addr
+                        .clone()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow!("peer not found on LAN and no relay server configured"))?;
+                    (r, cfg.relay_token.clone())
+                };
                 let target_pid = peer_id_opt.ok_or_else(|| anyhow!("missing peer id"))?;
                 if is_ws_relay(&relay_str) {
-                    let (r, w) = connect_ws_client(&relay_str, &target_pid).await?;
+                    let (r, w) = connect_ws_client(&relay_str, &target_pid, relay_tok.as_deref()).await?;
                     let stream = handshake_initiator(Box::new(r) as BoxReader, Box::new(w) as BoxWriter, &self.identity, &display_name, TransportMode::RelayE2ee).await?;
                     self.finish_client_handshake(stream, requested, auth_proof).await?
                 } else {
@@ -845,19 +857,29 @@ impl OrbideskCore {
             },
         );
 
-        // Save recent peer
+        // Save recent peer (preserving known LAN MAC for Wake-on-LAN)
+        let known_mac = self
+            .lan_registry
+            .list_active()
+            .into_iter()
+            .find(|p| p.peer_id == peer.peer_id)
+            .and_then(|p| p.mac_addr);
         {
             let mut cfg = self.config.write().await;
             let fp = orbidesk_crypto::fingerprint_pubkey(&peer.ed25519_pubkey);
             if let Some(existing) = cfg.saved_peers.iter_mut().find(|p| p.peer_id == peer.peer_id) {
                 existing.last_connected_ms = Some(now_ms());
                 existing.trusted_fingerprint = Some(fp);
+                if known_mac.is_some() {
+                    existing.mac_addr = known_mac;
+                }
             } else {
                 cfg.saved_peers.push(SavedPeer {
                     id: Uuid::new_v4().to_string(),
                     peer_id: peer.peer_id.clone(),
                     alias: peer.display_name.clone(),
                     addr: peer_hint_addr.map(|a| a.to_string()),
+                    mac_addr: known_mac,
                     favorite: false,
                     trusted_fingerprint: Some(fp),
                     last_connected_ms: Some(now_ms()),
@@ -1127,6 +1149,12 @@ impl OrbideskCore {
         guard
             .as_ref()
             .map(|(id, bytes)| (*id, B64.encode(bytes)))
+    }
+
+    pub async fn wake_peer(&self, mac: &str, broadcast: Option<&str>) -> Result<String> {
+        let msg = orbidesk_net::wol::send_wol(mac, broadcast).await?;
+        record_audit("wol", "magic_packet", mac, &msg, "ok", false);
+        Ok(msg)
     }
 
     pub async fn disconnect_session(&self, session_id: &str) -> Result<()> {

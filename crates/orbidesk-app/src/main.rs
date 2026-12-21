@@ -12,6 +12,10 @@ use orbidesk_core::OrbideskCore;
 #[derive(Debug, Parser)]
 #[command(name = "orbidesk", version, about = "Open-source E2EE Rust remote desktop & Orbiter browser bridge")]
 struct Cli {
+    /// Start minimized in the System Tray (background host mode).
+    #[arg(long, alias = "tray")]
+    background: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -20,18 +24,26 @@ struct Cli {
 enum Commands {
     /// Run headless host daemon accepting incoming E2EE connections.
     Host {
-        /// Optional zero-knowledge relay server address (host:port).
+        /// Optional zero-knowledge relay server (wss:// URL or host:port).
         #[arg(long)]
         relay: Option<String>,
     },
     /// Open a quick E2EE connection from the CLI.
     Connect {
-        /// Remote 9-digit Peer ID or direct IP:port.
+        /// Remote 9-digit Peer ID or direct host:port.
         target: String,
         #[arg(long)]
         view_only: bool,
         #[arg(long)]
         browser: bool,
+    },
+    /// Send a Wake-on-LAN Magic Packet to power on a sleeping PC on the LAN.
+    Wake {
+        /// Target MAC address (e.g. AA:BB:CC:DD:EE:FF).
+        mac: String,
+        /// Optional directed broadcast IP (defaults to 255.255.255.255).
+        #[arg(long)]
+        broadcast: Option<String>,
     },
     /// Run JSON-RPC 2.0 stdio MCP server for Antigravity, Orbiter, and Orbiter Harness.
     Mcp,
@@ -81,15 +93,25 @@ fn main() -> Result<()> {
             tokio::signal::ctrl_c().await?;
             Ok(())
         }),
+        Some(Commands::Wake { mac, broadcast }) => rt.block_on(async move {
+            let msg = core.wake_peer(&mac, broadcast.as_deref()).await?;
+            println!("{msg}");
+            Ok(())
+        }),
         None => {
             orbidesk_platform::detach_console();
             let _guard = rt.enter();
-            let url = rt.block_on(async {
+            let (url, peer_id, minimize_to_tray) = rt.block_on(async {
                 let _ = core.start_host_services().await;
                 let (origin, _token) = server::start_local_server(core.clone()).await?;
-                Ok::<String, anyhow::Error>(origin)
+                let min_tray = core.config.read().await.minimize_to_tray;
+                Ok::<(String, String, bool), anyhow::Error>((
+                    origin,
+                    core.peer_id().to_string(),
+                    min_tray,
+                ))
             })?;
-            desktop::launch_window(&url)
+            desktop::launch_window(&url, &peer_id, cli.background, minimize_to_tray)
         }
     }
 }

@@ -3,6 +3,7 @@
 pub mod lan;
 pub mod relay_client;
 pub mod transport;
+pub mod wol;
 pub mod ws_relay;
 
 use anyhow::{anyhow, Result};

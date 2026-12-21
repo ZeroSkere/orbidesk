@@ -27,20 +27,34 @@ fn normalize_base(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
 }
 
+fn append_key_param(url: String, relay_token: Option<&str>) -> String {
+    match relay_token.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) => {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{sep}key={tok}")
+        }
+        None => url,
+    }
+}
+
 /// Connect a host signaling WebSocket to the zero-knowledge relay and invoke `on_token`
 /// whenever a remote client requests pairing.
 pub async fn run_ws_host_signaling<F>(
     relay_base: &str,
     peer_id: &PeerId,
+    relay_token: Option<&str>,
     on_token: F,
 ) -> Result<()>
 where
     F: Fn(String) + Send + Sync + 'static,
 {
-    let url = format!(
-        "{}/ws/host?peer_id={}",
-        normalize_base(relay_base),
-        peer_id.compact()
+    let url = append_key_param(
+        format!(
+            "{}/ws/host?peer_id={}",
+            normalize_base(relay_base),
+            peer_id.compact()
+        ),
+        relay_token,
     );
     let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(12), connect_async(&url))
         .await
@@ -96,11 +110,15 @@ where
 pub async fn connect_ws_client(
     relay_base: &str,
     target_peer_id: &PeerId,
+    relay_token: Option<&str>,
 ) -> Result<(ReadHalf<DuplexStream>, WriteHalf<DuplexStream>)> {
-    let url = format!(
-        "{}/ws/client?target={}",
-        normalize_base(relay_base),
-        target_peer_id.compact()
+    let url = append_key_param(
+        format!(
+            "{}/ws/client?target={}",
+            normalize_base(relay_base),
+            target_peer_id.compact()
+        ),
+        relay_token,
     );
     open_ws_tunnel(&url).await
 }
@@ -109,8 +127,12 @@ pub async fn connect_ws_client(
 pub async fn join_ws_host_tunnel(
     relay_base: &str,
     token: &str,
+    relay_token: Option<&str>,
 ) -> Result<(ReadHalf<DuplexStream>, WriteHalf<DuplexStream>)> {
-    let url = format!("{}/ws/join?token={}", normalize_base(relay_base), token);
+    let url = append_key_param(
+        format!("{}/ws/join?token={}", normalize_base(relay_base), token),
+        relay_token,
+    );
     open_ws_tunnel(&url).await
 }
 
@@ -216,7 +238,7 @@ mod tests {
 
         let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<String>(4);
         let sig_task = tokio::spawn(async move {
-            let _ = run_ws_host_signaling(base, &host_id.peer_id(), move |tok| {
+            let _ = run_ws_host_signaling(base, &host_id.peer_id(), None, move |tok| {
                 let _ = tok_tx.try_send(tok);
             })
             .await;
@@ -230,7 +252,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let (r, w) = join_ws_host_tunnel(base, &token).await.unwrap();
+            let (r, w) = join_ws_host_tunnel(base, &token, None).await.unwrap();
             let mut enc = handshake_responder(r, w, &host_id_clone, "Host-CF", TransportMode::RelayE2ee)
                 .await
                 .unwrap();
@@ -238,7 +260,7 @@ mod tests {
             (enc.peer.sas, msg)
         });
 
-        let (cr, cw) = connect_ws_client(base, &target_pid).await.unwrap();
+        let (cr, cw) = connect_ws_client(base, &target_pid, None).await.unwrap();
         let mut client_enc = handshake_initiator(cr, cw, &client_id, "Client-CF", TransportMode::RelayE2ee)
             .await
             .unwrap();

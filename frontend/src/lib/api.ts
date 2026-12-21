@@ -78,6 +78,7 @@ export interface SavedPeer {
   peer_id: string;
   alias: string;
   addr?: string | null;
+  mac_addr?: string | null;
   favorite: boolean;
   trusted_fingerprint?: string | null;
   last_connected_ms?: number | null;
@@ -89,6 +90,7 @@ export interface DiscoveredPeer {
   display_name: string;
   addr: string;
   pubkey_fp: string;
+  mac_addr?: string | null;
   age_secs: number;
 }
 
@@ -105,10 +107,14 @@ export interface AppStatus {
   peer_id: string;
   display_name: string;
   pubkey_fingerprint: string;
+  local_mac?: string | null;
   host_listening: boolean;
   host_port: number;
   allow_incoming: boolean;
+  start_on_boot: boolean;
+  minimize_to_tray: boolean;
   relay_addr: string | null;
+  has_relay_token: boolean;
   unattended_enabled: boolean;
   cdp_port: number | null;
   allow_browser_by_default: boolean;

@@ -6,11 +6,12 @@ import {
   Globe,
   Laptop,
   Lock,
+  Power,
   Radio,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { AppStatus, SavedPeer } from "../lib/api";
+import { apiFetch, AppStatus, SavedPeer } from "../lib/api";
 import { Badge, Button, ConfirmDialog, EmptyState, SectionHeader, StatusDot } from "./ui";
 
 interface ConnectViewProps {
@@ -33,6 +34,22 @@ export function ConnectView({
   const [error, setError] = useState<string | null>(null);
   const [copiedMsg, setCopiedMsg] = useState("");
   const [peerToDelete, setPeerToDelete] = useState<SavedPeer | null>(null);
+  const [wolMac, setWolMac] = useState("");
+  const [wolBroadcast, setWolBroadcast] = useState("");
+  const [wolMsg, setWolMsg] = useState("");
+
+  const handleWake = async (mac: string, broadcast?: string) => {
+    setWolMsg("");
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>("/api/wake", {
+        method: "POST",
+        body: JSON.stringify({ mac, broadcast: broadcast?.trim() || undefined }),
+      });
+      setWolMsg(res.message);
+    } catch (err) {
+      setWolMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handleCopyId = async () => {
     try {
@@ -99,6 +116,7 @@ export function ConnectView({
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-2 border-t border-[var(--border-muted)] text-[11px] text-[var(--text-secondary)]">
               <span className="font-mono-tech">FP {status.pubkey_fingerprint}</span>
               <span className="tabular-nums">TCP/Noise :{status.host_port}</span>
+              {status.local_mac && <span className="font-mono-tech">MAC {status.local_mac}</span>}
               <span>{status.relay_addr ? "Relay ready" : "LAN Direct"}</span>
             </div>
 
@@ -259,10 +277,22 @@ export function ConnectView({
                       <div className="text-[11px] font-mono-tech text-[var(--text-tertiary)]">
                         {peer.peer_id}
                         {peer.addr ? ` · ${peer.addr}` : ""}
+                        {peer.mac_addr ? ` · ${peer.mac_addr}` : ""}
                       </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {peer.mac_addr && (
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        title={`Wake ${peer.alias} via Wake-on-LAN`}
+                        onClick={() => void handleWake(peer.mac_addr!)}
+                      >
+                        <Power className="w-3 h-3" />
+                        Wake
+                      </Button>
+                    )}
                     <Button
                       size="xs"
                       variant="secondary"
@@ -283,6 +313,44 @@ export function ConnectView({
                 </div>
               ))}
             </div>
+          )}
+        </section>
+
+        {/* Wake-on-LAN */}
+        <section className="flex flex-col gap-2">
+          <SectionHeader title="Wake-on-LAN (Power On Sleeping PC)" />
+          <form
+            className="flex flex-wrap items-center gap-2 pt-1"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (wolMac.trim()) void handleWake(wolMac.trim(), wolBroadcast);
+            }}
+          >
+            <input
+              type="text"
+              value={wolMac}
+              onChange={(e) => setWolMac(e.target.value)}
+              placeholder="MAC e.g. AA:BB:CC:DD:EE:FF"
+              aria-label="Target MAC address for Wake-on-LAN"
+              className="flex-1 min-w-[200px] h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] placeholder:font-sans"
+            />
+            <input
+              type="text"
+              value={wolBroadcast}
+              onChange={(e) => setWolBroadcast(e.target.value)}
+              placeholder="Broadcast (optional, 255.255.255.255)"
+              aria-label="Broadcast IP for Wake-on-LAN"
+              className="w-[220px] h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] placeholder:font-sans"
+            />
+            <Button type="submit" size="sm" variant="secondary" disabled={!wolMac.trim()}>
+              <Power className="w-3.5 h-3.5" />
+              Wake PC
+            </Button>
+          </form>
+          {wolMsg && (
+            <p role="status" className="text-[12px] text-[var(--text-secondary)] m-0">
+              {wolMsg}
+            </p>
           )}
         </section>
       </div>
