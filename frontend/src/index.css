@@ -1,0 +1,149 @@
+@import "tailwindcss";
+@import "./styles/tokens.css";
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100dvh;
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native <dialog> scroll containment & backdrop (Modern Web Guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-dialog);
+  padding: 0;
+  max-width: min(460px, calc(100vw - 32px));
+  width: 100%;
+  margin: auto;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(8, 10, 14, 0.72);
+}
+
+/* Accessible focus outline */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Toolbar & Popover standards (Modern Web Guidance) */
+[role="toolbar"] button {
+  min-inline-size: 28px;
+  min-block-size: 28px;
+}
+
+@media (pointer: coarse) {
+  [role="toolbar"] button {
+    min-inline-size: 36px;
+    min-block-size: 36px;
+  }
+}
+
+[role="toolbar"] button[aria-pressed="true"] {
+  background: var(--accent-muted);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+
+[role="separator"][aria-orientation="vertical"] {
+  width: 1px;
+  height: 18px;
+  border-inline-start: 1px solid var(--border-subtle);
+  margin-inline: 2px;
+}
+
+/* Popover styling with Anchor Positioning + fallback */
+[popover] {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-dialog);
+  padding: 4px;
+  min-width: 180px;
+  inset: auto;
+  margin: 0;
+}
+
+[popover]:is(:popover-open, .\:popover-open) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+@supports not selector(:popover-open) {
+  [popover]:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+@supports (position-area: block-end) {
+  .anchored-popover {
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline;
+    margin-top: 4px;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .anchored-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+/* Remote canvas stage efficiency (Modern Web Guidance) */
+.remote-stage {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 100% auto 600px;
+}
+
+/* Reduced motion & hover media guards */
+@media (prefers-reduced-motion: no-preference) {
+  .ui-transition {
+    transition: background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+}
+
+@media (hover: hover) {
+  .hover-surface:hover {
+    background: var(--bg-hover);
+  }
+}
+
+@media (forced-colors: active) {
+  [role="toolbar"] button[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    color: ButtonText;
+  }
+}

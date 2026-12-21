@@ -1,0 +1,47 @@
+/* Orbidesk — Centralized Permanent Design Tokens (ORBITER Design System) */
+:root {
+  color-scheme: dark;
+
+  --bg-canvas: #0d0f12;
+  --bg-subtle: #12151a;
+  --bg-elevated: #181c22;
+  --bg-hover: #20252d;
+
+  --border-subtle: #292f38;
+  --border-muted: #1e232b;
+  --border-strong: #39414e;
+
+  --text-primary: #e8ecf2;
+  --text-secondary: #929ba8;
+  --text-tertiary: #66707e;
+
+  --accent: #6489f5;
+  --accent-hover: #7a9bf7;
+  --accent-muted: rgba(100, 137, 245, 0.14);
+  --accent-border: rgba(100, 137, 245, 0.36);
+
+  --status-success: #3fb979;
+  --status-success-bg: rgba(63, 185, 121, 0.12);
+  --status-warning: #d9a648;
+  --status-warning-bg: rgba(217, 166, 72, 0.12);
+  --status-error: #e06363;
+  --status-error-bg: rgba(224, 99, 99, 0.12);
+  --status-info: #6489f5;
+  --status-info-bg: rgba(100, 137, 245, 0.12);
+
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+
+  --shadow-dialog: 0 18px 44px rgba(0, 0, 0, 0.55);
+
+  --ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 120ms;
+  --duration-normal: 160ms;
+
+  --font-sans: "Inter", "Geist", "Segoe UI Variable", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Geist Mono", "Cascadia Code", ui-monospace, monospace;
+
+  accent-color: var(--accent);
+  scrollbar-color: var(--border-subtle) transparent;
+}

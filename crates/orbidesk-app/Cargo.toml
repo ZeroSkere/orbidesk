@@ -1,0 +1,31 @@
+[package]
+name = "orbidesk-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Orbidesk native desktop app (WebView2), hardened local API, CLI, and Orbiter MCP server."
+
+[[bin]]
+name = "orbidesk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+orbidesk-browser = { path = "../orbidesk-browser" }
+orbidesk-core = { path = "../orbidesk-core" }
+orbidesk-crypto = { path = "../orbidesk-crypto" }
+orbidesk-platform = { path = "../orbidesk-platform" }
+orbidesk-proto = { path = "../orbidesk-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tao.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+wry.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "orbidesk-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hybrid dirty-rect tile encoder (lossless LZ4 CrispText + adaptive JPEG) and rate controller for Orbidesk."
+
+[dependencies]
+anyhow.workspace = true
+fast_image_resize.workspace = true
+jpeg-encoder.workspace = true
+lz4_flex.workspace = true
+orbidesk-proto = { path = "../orbidesk-proto" }

@@ -1,0 +1,16 @@
+[package]
+name = "orbidesk-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated OS platform layer (DXGI/GDI capture, SendInput, Credential Vault, Escx2 kill-switch) for Orbidesk."
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+orbidesk-proto = { path = "../orbidesk-proto" }
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

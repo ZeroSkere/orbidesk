@@ -1,0 +1,144 @@
+use crate::safety::orbidesk_dir;
+use anyhow::Result;
+use orbidesk_crypto::{IdentityKeypair, TrustedPeersStore};
+use orbidesk_platform::keystore::KeyStore;
+use orbidesk_proto::{PeerId, PermissionSet};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPeer {
+    pub id: String,
+    pub peer_id: PeerId,
+    pub alias: String,
+    pub addr: Option<String>,
+    pub favorite: bool,
+    pub trusted_fingerprint: Option<String>,
+    pub last_connected_ms: Option<u128>,
+    #[serde(default)]
+    pub default_browser: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub display_name: String,
+    pub host_port: u16,
+    pub allow_incoming: bool,
+    pub relay_addr: Option<String>,
+    pub unattended_enabled: bool,
+    /// Argon2id PHC hash stored separately in OS KeyStore when possible;
+    /// kept empty on disk if OS KeyStore succeeds.
+    #[serde(default)]
+    pub unattended_hash_fallback: Option<String>,
+    pub cdp_port: Option<u16>,
+    pub allow_browser_by_default: bool,
+    pub browser_allowed_domains: Vec<String>,
+    pub saved_peers: Vec<SavedPeer>,
+    #[serde(default)]
+    pub trusted_peers: TrustedPeersStore,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "Orbidesk-PC".into());
+        Self {
+            display_name: hostname,
+            host_port: orbidesk_net::DEFAULT_HOST_PORT,
+            allow_incoming: true,
+            relay_addr: None,
+            unattended_enabled: false,
+            unattended_hash_fallback: None,
+            cdp_port: None,
+            allow_browser_by_default: false,
+            browser_allowed_domains: Vec::new(),
+            saved_peers: Vec::new(),
+            trusted_peers: TrustedPeersStore::default(),
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    orbidesk_dir().join("config.toml")
+}
+
+pub fn load_config() -> AppConfig {
+    let path = config_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return AppConfig::default();
+    };
+    toml::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string_pretty(cfg)?;
+    fs::write(&path, text)?;
+    Ok(())
+}
+
+/// Load or generate the persistent Ed25519 identity keypair backed by OS KeyStore.
+pub fn load_or_create_identity() -> Result<IdentityKeypair> {
+    if let Ok(Some(bytes)) = KeyStore::load_secret("identity_ed25519") {
+        if let Ok(id) = IdentityKeypair::from_secret_bytes(&bytes) {
+            return Ok(id);
+        }
+    }
+    // Fallback file in ~/.orbidesk if OS KeyStore is unavailable
+    let key_file = orbidesk_dir().join("identity.key");
+    if let Ok(bytes) = fs::read(&key_file) {
+        if let Ok(id) = IdentityKeypair::from_secret_bytes(&bytes) {
+            let _ = KeyStore::save_secret("identity_ed25519", bytes.as_slice());
+            return Ok(id);
+        }
+    }
+    let id = IdentityKeypair::generate();
+    let secret = id.to_secret_bytes();
+    if KeyStore::save_secret("identity_ed25519", secret.as_slice()).is_err() {
+        let dir = orbidesk_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(&key_file, secret.as_slice());
+    }
+    Ok(id)
+}
+
+pub fn save_unattended_hash(cfg: &mut AppConfig, phc_hash: String) -> Result<()> {
+    if KeyStore::save_secret("unattended_argon2", phc_hash.as_bytes()).is_ok() {
+        cfg.unattended_hash_fallback = None;
+    } else {
+        cfg.unattended_hash_fallback = Some(phc_hash);
+    }
+    cfg.unattended_enabled = true;
+    save_config(cfg)
+}
+
+pub fn load_unattended_hash(cfg: &AppConfig) -> Option<String> {
+    if let Ok(Some(bytes)) = KeyStore::load_secret("unattended_argon2") {
+        if let Ok(s) = String::from_utf8(bytes.to_vec()) {
+            return Some(s);
+        }
+    }
+    cfg.unattended_hash_fallback.clone()
+}
+
+pub fn clear_unattended_hash(cfg: &mut AppConfig) -> Result<()> {
+    let _ = KeyStore::delete_secret("unattended_argon2");
+    cfg.unattended_hash_fallback = None;
+    cfg.unattended_enabled = false;
+    save_config(cfg)
+}
+
+pub fn default_requested_permissions(with_browser: bool, view_only: bool) -> PermissionSet {
+    if view_only {
+        PermissionSet::view_only()
+    } else if with_browser {
+        PermissionSet::control_with_browser(Vec::new())
+    } else {
+        PermissionSet::standard_control()
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "orbidesk-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-hostable zero-knowledge signaling and blind E2EE relay server for Orbidesk."
+
+[[bin]]
+name = "orbidesk-relay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+orbidesk-net = { path = "../orbidesk-net" }
+orbidesk-proto = { path = "../orbidesk-proto" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+orbidesk-crypto = { path = "../orbidesk-crypto" }

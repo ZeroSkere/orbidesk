@@ -1,0 +1,21 @@
+[package]
+name = "orbidesk-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ed25519 identity, Noise_XX E2EE transport, SAS anti-MITM verification, Argon2id auth, and TOFU trust store."
+
+[dependencies]
+argon2.workspace = true
+base64.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+orbidesk-proto = { path = "../orbidesk-proto" }
+rand.workspace = true
+serde.workspace = true
+snow.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

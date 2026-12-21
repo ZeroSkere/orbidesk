@@ -1,0 +1,28 @@
+# Rust
+/target
+/dist
+Cargo.lock.bak
+**/*.rs.bk
+
+# Frontend
+/frontend/node_modules
+/frontend/dist
+/frontend/*.tsbuildinfo
+
+# WebView2 runtime cache
+*.WebView2
+EBWebView/
+
+# Local secrets & keys
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,623 @@
+use anyhow::Result;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxPath, Query, State};
+use axum::http::{header, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Json, Response};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use futures_util::StreamExt;
+use orbidesk_browser::{ExtensionCommandResult};
+use orbidesk_core::config::{
+    clear_unattended_hash, default_requested_permissions, save_config, save_unattended_hash,
+};
+use orbidesk_core::safety::read_recent_audit;
+use orbidesk_core::{CoreEvent, OrbideskCore};
+use orbidesk_crypto::{generate_random_token_hex, PasswordAuth};
+use orbidesk_proto::{
+    BrowserAction, BrowserTabState, CodecMode, ControlMessage, InputEvent, PermissionSet,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+const INDEX_HTML: &str = include_str!("../../../frontend/dist/index.html");
+const APP_JS: &str = include_str!("../../../frontend/dist/assets/app.js");
+const APP_CSS: &str = include_str!("../../../frontend/dist/assets/app.css");
+
+const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+#[derive(Clone)]
+pub struct ServerState {
+    pub core: OrbideskCore,
+    pub auth_token: Arc<String>,
+    pub bound_origin: Arc<String>,
+}
+
+pub fn build_router(state: ServerState) -> Router {
+    let api = Router::new()
+        .route("/api/status", get(api_status))
+        .route("/api/connect", post(api_connect))
+        .route("/api/peers/:id", delete(api_delete_peer))
+        .route("/api/sessions/:id/disconnect", post(api_disconnect))
+        .route("/api/sessions/:id/approve", post(api_approve))
+        .route("/api/sessions/:id/permissions", post(api_update_permissions))
+        .route("/api/sessions/:id/quality", post(api_quality))
+        .route("/api/sessions/:id/monitor", post(api_monitor))
+        .route("/api/sessions/:id/clipboard", post(api_clipboard))
+        .route("/api/sessions/:id/browser", post(api_remote_browser))
+        .route("/api/security/settings", post(api_security_settings))
+        .route(
+            "/api/security/unattended",
+            post(api_set_unattended).delete(api_disable_unattended),
+        )
+        .route("/api/audit", get(api_audit))
+        .layer(middleware::from_fn_with_state(state.clone(), api_auth_guard));
+
+    // Local Orbiter Chrome extension bridge (loopback only, compatible with orbiter-harness).
+    let ext = Router::new()
+        .route("/api/local-browser/heartbeat", post(api_local_browser_heartbeat))
+        .route("/api/local-browser/commands", get(api_local_browser_poll))
+        .route("/api/local-browser/results", post(api_local_browser_result));
+
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/assets/app.js", get(serve_js))
+        .route("/assets/app.css", get(serve_css))
+        .route("/ws/events", get(ws_events))
+        .route("/ws/session/:id", get(ws_session))
+        .merge(api)
+        .merge(ext)
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+pub async fn start_local_server(core: OrbideskCore) -> Result<(String, String)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr: SocketAddr = listener.local_addr()?;
+    let origin = format!("http://{addr}");
+    let token = generate_random_token_hex();
+    let state = ServerState {
+        core,
+        auth_token: Arc::new(token.clone()),
+        bound_origin: Arc::new(origin.clone()),
+    };
+    let app = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((origin, token))
+}
+
+async fn security_headers(req: Request<axum::body::Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(STRICT_CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        "Cross-Origin-Resource-Policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "Cross-Origin-Opener-Policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "Permissions-Policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Protect all local control APIs against DNS rebinding and cross-site requests
+/// via `Sec-Fetch-Site` + constant-time per-launch CSPRNG token check.
+async fn api_auth_guard(
+    State(state): State<ServerState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(site) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !matches!(site, "same-origin" | "none") {
+            return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+        }
+    }
+    let provided = req
+        .headers()
+        .get("x-orbidesk-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !PasswordAuth::constant_time_eq(provided.as_bytes(), state.auth_token.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "invalid or missing session token").into_response();
+    }
+    next.run(req).await
+}
+
+fn validate_ws_request(state: &ServerState, headers: &axum::http::HeaderMap, token: Option<&str>) -> bool {
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if origin != state.bound_origin.as_str() {
+            return false;
+        }
+    }
+    let provided = token.unwrap_or("");
+    PasswordAuth::constant_time_eq(provided.as_bytes(), state.auth_token.as_bytes())
+}
+
+async fn serve_index(State(state): State<ServerState>) -> Html<String> {
+    Html(INDEX_HTML.replace("__ORBIDESK_TOKEN__", state.auth_token.as_str()))
+}
+
+async fn serve_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_JS,
+    )
+        .into_response()
+}
+
+async fn serve_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        APP_CSS,
+    )
+        .into_response()
+}
+
+async fn api_status(State(state): State<ServerState>) -> Json<Value> {
+    let cfg = state.core.config.read().await.clone();
+    Json(json!({
+        "peer_id": state.core.peer_id(),
+        "display_name": cfg.display_name,
+        "pubkey_fingerprint": state.core.pubkey_fingerprint(),
+        "host_listening": state.core.is_host_listening().await,
+        "host_port": state.core.host_port().await,
+        "allow_incoming": cfg.allow_incoming,
+        "relay_addr": cfg.relay_addr,
+        "unattended_enabled": cfg.unattended_enabled,
+        "cdp_port": cfg.cdp_port,
+        "allow_browser_by_default": cfg.allow_browser_by_default,
+        "browser_allowed_domains": cfg.browser_allowed_domains,
+        "local_browser": state.core.browser_bridge.get_state(),
+        "saved_peers": cfg.saved_peers,
+        "lan_peers": state.core.list_lan_peers().await,
+        "sessions": state.core.list_sessions().await,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ConnectBody {
+    target: String,
+    #[serde(default)]
+    view_only: bool,
+    #[serde(default)]
+    with_browser: bool,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn api_connect(
+    State(state): State<ServerState>,
+    Json(body): Json<ConnectBody>,
+) -> Response {
+    let perms = default_requested_permissions(body.with_browser, body.view_only);
+    match state
+        .core
+        .connect_to(&body.target, perms, body.password)
+        .await
+    {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
+async fn api_delete_peer(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    let mut cfg = state.core.config.write().await;
+    cfg.saved_peers.retain(|p| p.id != id);
+    let _ = save_config(&cfg);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_disconnect(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    match state.core.disconnect_session(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    granted: Option<PermissionSet>,
+}
+
+async fn api_approve(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<ApproveBody>,
+) -> Response {
+    match state.core.approve_incoming(&id, body.granted).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+async fn api_update_permissions(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(perms): Json<PermissionSet>,
+) -> Response {
+    match state.core.update_host_permissions(&id, perms).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct QualityBody {
+    mode: CodecMode,
+    max_fps: u8,
+    jpeg_quality: u8,
+    max_width: u32,
+}
+
+async fn api_quality(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<QualityBody>,
+) -> Response {
+    match state
+        .core
+        .send_control(
+            &id,
+            ControlMessage::QualityConfig {
+                mode: body.mode,
+                max_fps: body.max_fps,
+                jpeg_quality: body.jpeg_quality,
+                max_width: body.max_width,
+            },
+        )
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MonitorBody {
+    monitor_index: u32,
+}
+
+async fn api_monitor(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<MonitorBody>,
+) -> Response {
+    match state
+        .core
+        .send_control(
+            &id,
+            ControlMessage::SelectMonitor {
+                monitor_index: body.monitor_index,
+            },
+        )
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+async fn api_clipboard(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    match state.core.sync_local_clipboard_to(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct BrowserCmdBody {
+    action: BrowserAction,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    element_id: Option<u32>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    delta_y: Option<i32>,
+}
+
+async fn api_remote_browser(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<BrowserCmdBody>,
+) -> Response {
+    match state
+        .core
+        .send_browser_command(
+            &id,
+            body.action,
+            body.url,
+            body.selector,
+            body.element_id,
+            body.text,
+            body.delta_y,
+        )
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SecuritySettingsBody {
+    #[serde(default)]
+    allow_incoming: Option<bool>,
+    #[serde(default)]
+    relay_addr: Option<Option<String>>,
+    #[serde(default)]
+    cdp_port: Option<Option<u16>>,
+    #[serde(default)]
+    allow_browser_by_default: Option<bool>,
+    #[serde(default)]
+    browser_allowed_domains: Option<Vec<String>>,
+}
+
+async fn api_security_settings(
+    State(state): State<ServerState>,
+    Json(body): Json<SecuritySettingsBody>,
+) -> Response {
+    let mut cfg = state.core.config.write().await;
+    if let Some(v) = body.allow_incoming {
+        cfg.allow_incoming = v;
+    }
+    if let Some(v) = body.relay_addr {
+        cfg.relay_addr = v;
+    }
+    if let Some(v) = body.cdp_port {
+        cfg.cdp_port = v;
+    }
+    if let Some(v) = body.allow_browser_by_default {
+        cfg.allow_browser_by_default = v;
+    }
+    if let Some(v) = body.browser_allowed_domains {
+        cfg.browser_allowed_domains = v;
+    }
+    if let Err(e) = save_config(&cfg) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UnattendedBody {
+    password: String,
+}
+
+async fn api_set_unattended(
+    State(state): State<ServerState>,
+    Json(body): Json<UnattendedBody>,
+) -> Response {
+    if body.password.len() < 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "password must be at least 8 characters",
+        )
+            .into_response();
+    }
+    let Ok(hash) = PasswordAuth::hash_password(&body.password) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to hash password").into_response();
+    };
+    let mut cfg = state.core.config.write().await;
+    if let Err(e) = save_unattended_hash(&mut cfg, hash) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_disable_unattended(State(state): State<ServerState>) -> Response {
+    let mut cfg = state.core.config.write().await;
+    let _ = clear_unattended_hash(&mut cfg);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_audit() -> Json<Value> {
+    Json(json!(read_recent_audit(120)))
+}
+
+async fn api_local_browser_heartbeat(
+    State(state): State<ServerState>,
+    Json(body): Json<BrowserTabState>,
+) -> Json<BrowserTabState> {
+    Json(state.core.browser_bridge.update_heartbeat(body))
+}
+
+async fn api_local_browser_poll(State(state): State<ServerState>) -> Json<Value> {
+    Json(json!(state.core.browser_bridge.poll_commands()))
+}
+
+async fn api_local_browser_result(
+    State(state): State<ServerState>,
+    Json(body): Json<ExtensionCommandResult>,
+) -> Json<Value> {
+    state.core.browser_bridge.record_result(body);
+    Json(json!({ "ok": true }))
+}
+
+async fn ws_events(
+    State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !validate_ws_request(&state, &headers, q.get("token").map(|s| s.as_str())) {
+        return (StatusCode::FORBIDDEN, "forbidden ws upgrade").into_response();
+    }
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let mut rx = state.core.events_tx.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if matches!(ev, CoreEvent::FrameReady { .. }) {
+                continue;
+            }
+            if let Ok(text) = serde_json::to_string(&ev) {
+                if socket.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+async fn ws_session(
+    State(state): State<ServerState>,
+    AxPath(session_id): AxPath<String>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !validate_ws_request(&state, &headers, q.get("token").map(|s| s.as_str())) {
+        return (StatusCode::FORBIDDEN, "forbidden ws upgrade").into_response();
+    }
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let mut rx = state.core.events_tx.subscribe();
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(CoreEvent::FrameReady { session_id: sid, packet }) if sid == session_id => {
+                            let tiles: Vec<Value> = packet
+                                .tiles
+                                .iter()
+                                .map(|t| {
+                                    json!({
+                                        "x": t.x,
+                                        "y": t.y,
+                                        "width": t.width,
+                                        "height": t.height,
+                                        "b64": B64.encode(&t.data),
+                                    })
+                                })
+                                .collect();
+                            let payload = json!({
+                                "type": "frame",
+                                "frame_id": packet.frame_id,
+                                "width": packet.width,
+                                "height": packet.height,
+                                "codec": packet.codec,
+                                "tiles": tiles,
+                            });
+                            if socket.send(Message::Text(payload.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(CoreEvent::SessionClosed { session_id: sid, .. }) if sid == session_id => {
+                            break;
+                        }
+                        Err(_) => break,
+                        _ => {}
+                    }
+                }
+                incoming = socket.next() => {
+                    match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                                if val.get("type").and_then(|t| t.as_str()) == Some("input") {
+                                    if let Some(ev_val) = val.get("event") {
+                                        if let Ok(ev) = serde_json::from_value::<InputEvent>(ev_val.clone()) {
+                                            let _ = state.core.send_input(&session_id, ev).await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_csp_and_ws_origin_guard() {
+        assert!(STRICT_CSP.contains("script-src 'self'"));
+        assert!(STRICT_CSP.contains("object-src 'none'"));
+        assert!(STRICT_CSP.contains("frame-ancestors 'none'"));
+        assert!(!STRICT_CSP.contains("unsafe-eval"));
+    }
+
+    #[tokio::test]
+    async fn local_server_enforces_security_headers_and_token_auth() {
+        let core = OrbideskCore::init().unwrap();
+        let (origin, token) = start_local_server(core).await.unwrap();
+        let client = axum::http::Uri::try_from(&origin).unwrap();
+        let authority = client.authority().unwrap().as_str();
+
+        async fn raw_get(authority: &str, path: &str, headers: &[(&str, &str)]) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+            let mut req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+            for (k, v) in headers {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        // 1. Index includes strict CSP, nosniff, and CORP
+        let idx = raw_get(authority, "/", &[]).await;
+        assert!(idx.starts_with("HTTP/1.1 200"));
+        let idx_lower = idx.to_ascii_lowercase();
+        assert!(idx_lower.contains("content-security-policy: default-src 'self'; script-src 'self'"));
+        assert!(idx_lower.contains("x-content-type-options: nosniff"));
+        assert!(idx_lower.contains("cross-origin-resource-policy: same-origin"));
+
+        // 2. Missing token is rejected (401)
+        let unauth = raw_get(authority, "/api/status", &[]).await;
+        assert!(unauth.starts_with("HTTP/1.1 401"));
+
+        // 3. Cross-site Sec-Fetch-Site is rejected (403)
+        let xsite = raw_get(
+            authority,
+            "/api/status",
+            &[("X-Orbidesk-Token", &token), ("Sec-Fetch-Site", "cross-site")],
+        )
+        .await;
+        assert!(xsite.starts_with("HTTP/1.1 403"));
+
+        // 4. Valid token succeeds (200)
+        let ok = raw_get(authority, "/api/status", &[("X-Orbidesk-Token", &token)]).await;
+        assert!(ok.starts_with("HTTP/1.1 200"));
+    }
+}

@@ -1,0 +1,1104 @@
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod safety;
+
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use config::{load_config, load_or_create_identity, load_unattended_hash, save_config, AppConfig, SavedPeer};
+use orbidesk_browser::{BrowserPolicy, BrowserScope, LocalBrowserBridge};
+use orbidesk_crypto::{IdentityKeypair, PasswordAuth, RateLimiter};
+use orbidesk_media::{AdaptiveController, EncoderConfig, FrameDecoder, FrameEncoder};
+use orbidesk_net::lan::{run_lan_discovery, DiscoveredPeer, LanBeacon, LanRegistry};
+use orbidesk_net::relay_client::{connect_via_relay, join_relay_session, recv_signal, send_signal, RelaySignal};
+use orbidesk_net::transport::{connect_direct, DirectServer};
+use orbidesk_net::{handshake_initiator, handshake_responder, EncryptedReader, EncryptedWriter};
+use orbidesk_platform::{
+    active_window_info, get_clipboard_text, set_clipboard_text, spawn_kill_switch, InputInjector,
+    NativeCapturer, NativeInput, ScreenCapturer,
+};
+use orbidesk_proto::{
+    AuthProof, BrowserAction, BrowserTabState, BrowserWireRequest, BrowserWireResponse, CodecMode,
+    ControlMessage, FrameCodec, InputEvent, MonitorInfo, PeerId, PermissionSet, TransportMode,
+    VideoFramePacket, WireMessage, PROTOCOL_VERSION,
+};
+use safety::{check_input_policy, now_ms, record_audit};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub id: String,
+    pub peer_id: PeerId,
+    pub display_name: String,
+    pub direction: String, // "outgoing" | "incoming"
+    pub transport_mode: TransportMode,
+    pub sas_code: String,
+    pub status: String, // "connecting" | "awaiting_approval" | "connected" | "closed"
+    pub permissions: PermissionSet,
+    pub monitors: Vec<MonitorInfo>,
+    pub selected_monitor: u32,
+    pub codec_mode: CodecMode,
+    pub fps: f32,
+    pub rtt_ms: f32,
+    pub kbps: f32,
+    pub remote_browser: BrowserTabState,
+    pub last_frame_id: u64,
+    pub key_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingRequest {
+    pub session_id: String,
+    pub peer_id: PeerId,
+    pub display_name: String,
+    pub sas_code: String,
+    pub fingerprint: String,
+    pub transport_mode: TransportMode,
+    pub requested_permissions: PermissionSet,
+    pub key_warning: Option<String>,
+}
+
+type FrameBuffer = Arc<Mutex<Option<(u64, Vec<u8>)>>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CoreEvent {
+    IncomingRequest(IncomingRequest),
+    SessionUpdated(Box<SessionSnapshot>),
+    SessionClosed { session_id: String, reason: String },
+    FrameReady { session_id: String, packet: VideoFramePacket },
+    KillSwitchTriggered,
+}
+
+struct ActiveClientHandle {
+    snapshot: SessionSnapshot,
+    control_tx: mpsc::Sender<WireMessage>,
+    browser_waiters: Arc<Mutex<HashMap<Uuid, oneshot::Sender<BrowserWireResponse>>>>,
+    last_frame_jpeg: FrameBuffer,
+}
+
+struct ActiveHostHandle {
+    snapshot: SessionSnapshot,
+    permissions: Arc<RwLock<PermissionSet>>,
+    browser_policy: Arc<RwLock<BrowserPolicy>>,
+    shutdown: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+pub struct OrbideskCore {
+    pub identity: Arc<IdentityKeypair>,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub lan_registry: LanRegistry,
+    pub browser_bridge: LocalBrowserBridge,
+    pub events_tx: broadcast::Sender<CoreEvent>,
+    clients: Arc<RwLock<HashMap<String, ActiveClientHandle>>>,
+    hosts: Arc<RwLock<HashMap<String, ActiveHostHandle>>>,
+    pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<Option<PermissionSet>>>>>,
+    rate_limiter: Arc<Mutex<RateLimiter>>,
+    host_listening: Arc<AtomicBool>,
+    host_port: Arc<RwLock<u16>>,
+}
+
+impl OrbideskCore {
+    pub fn init() -> Result<Self> {
+        let cfg = load_config();
+        let identity = Arc::new(load_or_create_identity()?);
+        let (events_tx, _) = broadcast::channel(256);
+        let port = cfg.host_port;
+        Ok(Self {
+            identity,
+            config: Arc::new(RwLock::new(cfg)),
+            lan_registry: LanRegistry::new(),
+            browser_bridge: LocalBrowserBridge::new(),
+            events_tx,
+            clients: Arc::new(RwLock::new(HashMap::new())),
+            hosts: Arc::new(RwLock::new(HashMap::new())),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            rate_limiter: Arc::new(Mutex::new(RateLimiter::new())),
+            host_listening: Arc::new(AtomicBool::new(false)),
+            host_port: Arc::new(RwLock::new(port)),
+        })
+    }
+
+    pub fn peer_id(&self) -> PeerId {
+        self.identity.peer_id()
+    }
+
+    pub fn pubkey_fingerprint(&self) -> String {
+        self.identity.public_key_fingerprint()
+    }
+
+    pub async fn is_host_listening(&self) -> bool {
+        self.host_listening.load(Ordering::SeqCst)
+    }
+
+    pub async fn host_port(&self) -> u16 {
+        *self.host_port.read().await
+    }
+
+    pub async fn list_lan_peers(&self) -> Vec<DiscoveredPeer> {
+        self.lan_registry.list_active()
+    }
+
+    pub async fn list_sessions(&self) -> Vec<SessionSnapshot> {
+        let mut out = Vec::new();
+        for h in self.clients.read().await.values() {
+            out.push(h.snapshot.clone());
+        }
+        for h in self.hosts.read().await.values() {
+            out.push(h.snapshot.clone());
+        }
+        out
+    }
+
+    pub async fn get_session(&self, id: &str) -> Option<SessionSnapshot> {
+        if let Some(c) = self.clients.read().await.get(id) {
+            return Some(c.snapshot.clone());
+        }
+        if let Some(h) = self.hosts.read().await.get(id) {
+            return Some(h.snapshot.clone());
+        }
+        None
+    }
+
+    /// Start background Noise_XX/TCP host listener, LAN discovery beacon, and optional Relay registration.
+    pub async fn start_host_services(&self) -> Result<u16> {
+        let desired_port = self.config.read().await.host_port;
+        let bind_addr: SocketAddr = format!("0.0.0.0:{desired_port}").parse()?;
+        let server = match DirectServer::bind(bind_addr).await {
+            Ok(s) => s,
+            Err(_) => DirectServer::bind("0.0.0.0:0".parse()?).await?,
+        };
+        let actual_port = server.local_addr()?.port();
+        *self.host_port.write().await = actual_port;
+        self.host_listening.store(true, Ordering::SeqCst);
+
+        let display_name = self.config.read().await.display_name.clone();
+        let beacon = LanBeacon {
+            peer_id: self.peer_id(),
+            display_name,
+            host_port: actual_port,
+            pubkey_fp: self.pubkey_fingerprint(),
+        };
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let reg = self.lan_registry.clone();
+        tokio::spawn(async move {
+            let _ = run_lan_discovery(beacon, reg, sd_rx).await;
+        });
+
+        // Accept direct TCP+Noise_XX connections
+        let core_direct = self.clone();
+        tokio::spawn(async move {
+            info!("Orbidesk Noise_XX host listening on port {actual_port}");
+            while let Some((rx, tx, _peer_addr)) = server.accept().await {
+                let c = core_direct.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = c.handle_incoming_stream(rx, tx, TransportMode::DirectLan).await {
+                        warn!("incoming direct session ended: {e}");
+                    }
+                });
+            }
+        });
+
+        // Optional relay registration loop
+        let relay_opt = self.config.read().await.relay_addr.clone();
+        if let Some(relay_str) = relay_opt {
+            if let Ok(relay_addr) = relay_str.parse::<SocketAddr>() {
+                let core_relay = self.clone();
+                tokio::spawn(async move {
+                    core_relay.run_relay_host_loop(relay_addr).await;
+                });
+            }
+        }
+
+        Ok(actual_port)
+    }
+
+    async fn run_relay_host_loop(&self, relay_addr: SocketAddr) {
+        loop {
+            match TcpStream::connect(relay_addr).await {
+                Ok(mut sig) => {
+                    let _ = sig.set_nodelay(true);
+                    if send_signal(
+                        &mut sig,
+                        &RelaySignal::RegisterHost {
+                            peer_id: self.peer_id(),
+                        },
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        info!("Registered host {} with relay {relay_addr}", self.peer_id());
+                        while let Ok(signal) = recv_signal(&mut sig).await {
+                            if let RelaySignal::IncomingRelay { session_token } = signal {
+                                let c = self.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(data) = join_relay_session(relay_addr, session_token).await {
+                                        let (r, w) = data.into_split();
+                                        if let Err(e) = c
+                                            .handle_incoming_stream(r, w, TransportMode::RelayE2ee)
+                                            .await
+                                        {
+                                            warn!("relay host session ended: {e}");
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("relay {relay_addr} unreachable: {e}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    async fn handle_incoming_stream<R, W>(
+        &self,
+        rx: R,
+        tx: W,
+        transport_mode: TransportMode,
+    ) -> Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        if !self.config.read().await.allow_incoming {
+            return Err(anyhow!("incoming connections disabled by host"));
+        }
+
+        let display_name = self.config.read().await.display_name.clone();
+        let mut stream =
+            handshake_responder(rx, tx, &self.identity, &display_name, transport_mode).await?;
+
+        let peer_id_str = stream.peer.peer_id.to_string();
+        if let Err(e) = self.rate_limiter.lock().await.check(&peer_id_str) {
+            record_audit("security", "rate_limit", &peer_id_str, &e.to_string(), "blocked", false);
+            return Err(e.into());
+        }
+
+        // Expect Hello
+        let WireMessage::Control(ControlMessage::Hello {
+            protocol_version,
+            peer_id: _,
+            display_name: caller_name,
+            requested_permissions,
+            auth_proof,
+        }) = tokio::time::timeout(Duration::from_secs(10), stream.recv_message()).await??
+        else {
+            return Err(anyhow!("expected Hello message"));
+        };
+
+        if protocol_version != PROTOCOL_VERSION {
+            let _ = stream
+                .send_message(&WireMessage::Control(ControlMessage::Disconnect {
+                    reason: format!("protocol version mismatch: {protocol_version}"),
+                }))
+                .await;
+            return Err(anyhow!("unsupported protocol version {protocol_version}"));
+        }
+
+        // TOFU check
+        let key_warning = {
+            let mut cfg = self.config.write().await;
+            match cfg.trusted_peers.verify_or_pin(
+                &stream.peer.peer_id,
+                &caller_name,
+                &stream.peer.ed25519_pubkey,
+            ) {
+                Ok(_) => {
+                    let _ = save_config(&cfg);
+                    None
+                }
+                Err(e) => {
+                    record_audit("security", "tofu_mismatch", &peer_id_str, &e.to_string(), "blocked", false);
+                    Some(e.to_string())
+                }
+            }
+        };
+
+        let session_id = Uuid::new_v4().to_string();
+        let sas_code = stream.peer.sas.to_string();
+
+        // Check unattended password or trusted key first
+        let mut auto_granted: Option<PermissionSet> = None;
+        match auth_proof {
+            AuthProof::Password { password } => {
+                let cfg = self.config.read().await;
+                if cfg.unattended_enabled && key_warning.is_none() {
+                    if let Some(hash) = load_unattended_hash(&cfg) {
+                        if PasswordAuth::verify_password(&password, &hash) {
+                            self.rate_limiter.lock().await.record_success(&peer_id_str);
+                            let mut granted = requested_permissions.clone();
+                            // Enforce default-deny for remote browser unless explicitly allowed in config.
+                            if !cfg.allow_browser_by_default {
+                                granted.remote_browser = false;
+                            } else {
+                                granted.browser_allowed_domains = cfg.browser_allowed_domains.clone();
+                            }
+                            auto_granted = Some(granted);
+                        } else {
+                            self.rate_limiter.lock().await.record_failure(&peer_id_str);
+                            record_audit(
+                                "security",
+                                "unattended_auth_fail",
+                                &peer_id_str,
+                                "Invalid unattended password",
+                                "denied",
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+            AuthProof::TrustedKey { .. } => {
+                let cfg = self.config.read().await;
+                if cfg
+                    .trusted_peers
+                    .is_trusted_pubkey(&stream.peer.peer_id, &stream.peer.ed25519_pubkey)
+                    && key_warning.is_none()
+                {
+                    if let Some(tp) = cfg.trusted_peers.peers.get(&stream.peer.peer_id.compact()) {
+                        auto_granted = Some(requested_permissions.intersect(&tp.default_permissions));
+                    }
+                }
+            }
+            AuthProof::Interactive => {}
+        }
+
+        let granted_opt = if let Some(g) = auto_granted {
+            Some(g)
+        } else {
+            let (tx_app, rx_app) = oneshot::channel();
+            self.pending_approvals
+                .lock()
+                .await
+                .insert(session_id.clone(), tx_app);
+            let fp = orbidesk_crypto::fingerprint_pubkey(&stream.peer.ed25519_pubkey);
+            let _ = self.events_tx.send(CoreEvent::IncomingRequest(IncomingRequest {
+                session_id: session_id.clone(),
+                peer_id: stream.peer.peer_id.clone(),
+                display_name: caller_name.clone(),
+                sas_code: sas_code.clone(),
+                fingerprint: fp,
+                transport_mode,
+                requested_permissions: requested_permissions.clone(),
+                key_warning: key_warning.clone(),
+            }));
+            let decision = tokio::time::timeout(Duration::from_secs(60), rx_app)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+            self.pending_approvals.lock().await.remove(&session_id);
+            decision
+        };
+
+        let Some(granted_raw) = granted_opt else {
+            let _ = stream
+                .send_message(&WireMessage::Control(ControlMessage::SessionDecision {
+                    accepted: false,
+                    granted_permissions: PermissionSet::default_deny(),
+                    reason: Some("Connection denied by host user".into()),
+                    monitors: Vec::new(),
+                }))
+                .await;
+            record_audit("session", "incoming_denied", &peer_id_str, &caller_name, "denied", false);
+            return Ok(());
+        };
+
+        let effective = requested_permissions.intersect(&granted_raw);
+        let monitors = NativeCapturer::new().list_monitors();
+        stream
+            .send_message(&WireMessage::Control(ControlMessage::SessionDecision {
+                accepted: true,
+                granted_permissions: effective.clone(),
+                reason: None,
+                monitors: monitors.clone(),
+            }))
+            .await?;
+
+        record_audit(
+            "session",
+            "incoming_accepted",
+            &peer_id_str,
+            &format!(
+                "view={} input={} clipboard={} browser={}",
+                effective.view_screen,
+                effective.input_control,
+                effective.clipboard,
+                effective.remote_browser
+            ),
+            "ok",
+            false,
+        );
+
+        let browser_policy = Arc::new(RwLock::new(BrowserPolicy {
+            enabled: effective.remote_browser,
+            scope: if effective.browser_allowed_domains.is_empty() {
+                BrowserScope::CurrentTabOnly
+            } else {
+                BrowserScope::AllowedDomains(effective.browser_allowed_domains.clone())
+            },
+        }));
+        let perms = Arc::new(RwLock::new(effective.clone()));
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+
+        let snapshot = SessionSnapshot {
+            id: session_id.clone(),
+            peer_id: stream.peer.peer_id.clone(),
+            display_name: caller_name,
+            direction: "incoming".into(),
+            transport_mode,
+            sas_code,
+            status: "connected".into(),
+            permissions: effective,
+            monitors: monitors.clone(),
+            selected_monitor: 0,
+            codec_mode: CodecMode::Balanced,
+            fps: 0.0,
+            rtt_ms: 0.0,
+            kbps: 0.0,
+            remote_browser: self.browser_bridge.get_state(),
+            last_frame_id: 0,
+            key_warning,
+        };
+        self.hosts.write().await.insert(
+            session_id.clone(),
+            ActiveHostHandle {
+                snapshot: snapshot.clone(),
+                permissions: perms.clone(),
+                browser_policy: browser_policy.clone(),
+                shutdown: sd_tx.clone(),
+            },
+        );
+        let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(snapshot)));
+
+        let (mut enc_rx, mut enc_tx, _peer) = stream.into_split();
+        let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(64);
+
+        // Writer task
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if enc_tx.send_message(&msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Esc x 2 local kill-switch
+        let ks_stop = Arc::new(AtomicBool::new(false));
+        let ks = spawn_kill_switch(ks_stop.clone());
+        let selected_monitor = Arc::new(RwLock::new(0u32));
+        let quality_cfg = Arc::new(RwLock::new(EncoderConfig::default()));
+
+        // Capture loop
+        let cap_out = out_tx.clone();
+        let cap_perms = perms.clone();
+        let cap_mon = selected_monitor.clone();
+        let cap_q = quality_cfg.clone();
+        let mut cap_sd = sd_rx.clone();
+        let cap_task = tokio::spawn(async move {
+            let mut capturer = NativeCapturer::new();
+            let mut encoder = FrameEncoder::new(EncoderConfig::default());
+            let mut adaptive = AdaptiveController::default();
+            loop {
+                let tick_ms = (1000u64 / (adaptive.target_fps.max(10) as u64)).max(16);
+                tokio::select! {
+                    _ = cap_sd.changed() => {
+                        if *cap_sd.borrow() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(tick_ms)) => {
+                        if !cap_perms.read().await.view_screen {
+                            continue;
+                        }
+                        let mon_idx = *cap_mon.read().await;
+                        let q = cap_q.read().await.clone();
+                        if encoder.config().mode != q.mode || encoder.config().max_width != q.max_width {
+                            encoder.set_config(q);
+                        }
+                        let start = Instant::now();
+                        if let Ok(frame) = capturer.capture_monitor(mon_idx) {
+                            if let Ok(Some(pkt)) = encoder.encode_bgra(
+                                mon_idx,
+                                frame.width,
+                                frame.height,
+                                &frame.bgra,
+                                now_ms() as u64,
+                                false,
+                            ) {
+                                let enc_ms = start.elapsed().as_secs_f64() * 1000.0;
+                                adaptive.update(15.0, enc_ms);
+                                if cap_out.try_send(WireMessage::Video(pkt)).is_err() {
+                                    // Drop frame instead of building latency backlog
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut injector = NativeInput::new();
+        let close_reason: String;
+
+        loop {
+            if ks.is_triggered() {
+                close_reason = "kill_switch (Esc x 2)".into();
+                injector.release_all_keys();
+                record_audit("kill_switch", "abort", &peer_id_str, "Esc pressed twice", "revoked", false);
+                let _ = self.events_tx.send(CoreEvent::KillSwitchTriggered);
+                let _ = out_tx
+                    .send(WireMessage::Control(ControlMessage::Disconnect {
+                        reason: close_reason.clone(),
+                    }))
+                    .await;
+                break;
+            }
+            tokio::select! {
+                _ = sd_rx.changed() => {
+                    if *sd_rx.borrow() {
+                        close_reason = "closed by host".into();
+                        break;
+                    }
+                }
+                msg = tokio::time::timeout(Duration::from_millis(120), enc_rx.recv_message()) => {
+                    match msg {
+                        Err(_) => continue,
+                        Ok(Err(e)) => {
+                            close_reason = format!("peer closed: {e}");
+                            break;
+                        }
+                        Ok(Ok(wire)) => match wire {
+                            WireMessage::Input(ev) => {
+                                if !perms.read().await.input_control {
+                                    continue;
+                                }
+                                let active = active_window_info();
+                                let typed = match &ev {
+                                    InputEvent::TypeText { text } => Some(text.as_str()),
+                                    _ => None,
+                                };
+                                if let Err(reason) = check_input_policy(&active.title, &active.process_name, typed) {
+                                    record_audit("input", "blocked_sensitive", &peer_id_str, &reason, "blocked", true);
+                                    continue;
+                                }
+                                let mon_idx = *selected_monitor.read().await;
+                                let mon = monitors
+                                    .iter()
+                                    .find(|m| m.index == mon_idx)
+                                    .or_else(|| monitors.first());
+                                if let Some(m) = mon {
+                                    let _ = injector.inject(&ev, m);
+                                }
+                            }
+                            WireMessage::BrowserReq(req) => {
+                                let pol = browser_policy.read().await.clone();
+                                let cdp_port = self.config.read().await.cdp_port;
+                                let action_name = format!("{:?}", req.action);
+                                let res = self.browser_bridge.execute_gated(&pol, req, cdp_port).await;
+                                record_audit(
+                                    "browser",
+                                    &action_name,
+                                    &peer_id_str,
+                                    &res.message,
+                                    if res.blocked { "blocked" } else if res.ok { "ok" } else { "error" },
+                                    false,
+                                );
+                                let _ = out_tx.send(WireMessage::BrowserRes(Box::new(res))).await;
+                            }
+                            WireMessage::Control(ControlMessage::SelectMonitor { monitor_index }) => {
+                                *selected_monitor.write().await = monitor_index;
+                            }
+                            WireMessage::Control(ControlMessage::QualityConfig { mode, max_fps: _, jpeg_quality, max_width }) => {
+                                *quality_cfg.write().await = EncoderConfig {
+                                    mode,
+                                    max_width,
+                                    jpeg_quality,
+                                    tile_size: 128,
+                                };
+                            }
+                            WireMessage::Control(ControlMessage::ClipboardUpdate { text }) => {
+                                if perms.read().await.clipboard {
+                                    let _ = set_clipboard_text(&text);
+                                }
+                            }
+                            WireMessage::Control(ControlMessage::Ping { seq, ts_ms }) => {
+                                let _ = out_tx.send(WireMessage::Control(ControlMessage::Pong { seq, ts_ms })).await;
+                            }
+                            WireMessage::Control(ControlMessage::Disconnect { reason }) => {
+                                close_reason = reason;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        ks_stop.store(true, Ordering::Relaxed);
+        let _ = sd_tx.send(true);
+        injector.release_all_keys();
+        cap_task.abort();
+        writer_task.abort();
+        self.hosts.write().await.remove(&session_id);
+        let _ = self.events_tx.send(CoreEvent::SessionClosed {
+            session_id,
+            reason: close_reason,
+        });
+        Ok(())
+    }
+
+    pub async fn approve_incoming(&self, session_id: &str, granted: Option<PermissionSet>) -> Result<()> {
+        let sender = self.pending_approvals.lock().await.remove(session_id);
+        if let Some(tx) = sender {
+            let _ = tx.send(granted);
+            Ok(())
+        } else {
+            Err(anyhow!("no pending request for session {session_id}"))
+        }
+    }
+
+    pub async fn update_host_permissions(&self, session_id: &str, granted: PermissionSet) -> Result<()> {
+        let mut hosts = self.hosts.write().await;
+        let Some(h) = hosts.get_mut(session_id) else {
+            return Err(anyhow!("host session not found"));
+        };
+        *h.permissions.write().await = granted.clone();
+        *h.browser_policy.write().await = BrowserPolicy {
+            enabled: granted.remote_browser,
+            scope: if granted.browser_allowed_domains.is_empty() {
+                BrowserScope::CurrentTabOnly
+            } else {
+                BrowserScope::AllowedDomains(granted.browser_allowed_domains.clone())
+            },
+        };
+        h.snapshot.permissions = granted.clone();
+        record_audit(
+            "permission",
+            "live_update",
+            &h.snapshot.peer_id.to_string(),
+            &format!(
+                "view={} input={} clipboard={} browser={}",
+                granted.view_screen, granted.input_control, granted.clipboard, granted.remote_browser
+            ),
+            "ok",
+            false,
+        );
+        let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
+        Ok(())
+    }
+
+    /// Connect to a remote peer by Peer ID (LAN discovery / relay) or direct `IP:port`.
+    pub async fn connect_to(
+        &self,
+        target: &str,
+        requested: PermissionSet,
+        password: Option<String>,
+    ) -> Result<SessionSnapshot> {
+        let target_trim = target.trim();
+        let (mode, peer_hint_addr, peer_id_opt) = if let Ok(addr) = target_trim.parse::<SocketAddr>() {
+            (TransportMode::DirectLan, Some(addr), None)
+        } else if let Ok(pid) = PeerId::parse(target_trim) {
+            let lan = self
+                .lan_registry
+                .list_active()
+                .into_iter()
+                .find(|p| p.peer_id == pid);
+            if let Some(found) = lan {
+                (TransportMode::DirectLan, Some(found.addr), Some(pid))
+            } else {
+                (TransportMode::RelayE2ee, None, Some(pid))
+            }
+        } else {
+            return Err(anyhow!(
+                "invalid target '{target_trim}': enter a 9-digit Peer ID or IP:port"
+            ));
+        };
+
+        let display_name = self.config.read().await.display_name.clone();
+        let auth_proof = match password {
+            Some(pw) if !pw.is_empty() => AuthProof::Password { password: pw },
+            _ => AuthProof::Interactive,
+        };
+
+        let (enc_rx, enc_tx, peer, monitors, granted_perms, key_warning) = match (mode, peer_hint_addr) {
+            (TransportMode::DirectLan, Some(addr)) => {
+                let (rx, tx) = connect_direct(addr).await?;
+                let stream = handshake_initiator(rx, tx, &self.identity, &display_name, mode).await?;
+                self.finish_client_handshake(stream, requested, auth_proof).await?
+            }
+            (_, None) => {
+                let relay_str = self
+                    .config
+                    .read()
+                    .await
+                    .relay_addr
+                    .clone()
+                    .ok_or_else(|| anyhow!("peer not found on LAN and no relay server configured"))?;
+                let relay_addr: SocketAddr = relay_str.parse()?;
+                let target_pid = peer_id_opt.ok_or_else(|| anyhow!("missing peer id"))?;
+                let tcp = connect_via_relay(relay_addr, &target_pid).await?;
+                let (r, w) = tcp.into_split();
+                let stream = handshake_initiator(r, w, &self.identity, &display_name, TransportMode::RelayE2ee).await?;
+                self.finish_client_handshake(stream, requested, auth_proof).await?
+            }
+            _ => return Err(anyhow!("unsupported transport combination")),
+        };
+
+        let session_id = Uuid::new_v4().to_string();
+        let snapshot = SessionSnapshot {
+            id: session_id.clone(),
+            peer_id: peer.peer_id.clone(),
+            display_name: peer.display_name.clone(),
+            direction: "outgoing".into(),
+            transport_mode: peer.transport_mode,
+            sas_code: peer.sas.to_string(),
+            status: "connected".into(),
+            permissions: granted_perms,
+            monitors,
+            selected_monitor: 0,
+            codec_mode: CodecMode::Balanced,
+            fps: 0.0,
+            rtt_ms: 0.0,
+            kbps: 0.0,
+            remote_browser: BrowserTabState::default(),
+            last_frame_id: 0,
+            key_warning,
+        };
+
+        let (control_tx, mut control_rx) = mpsc::channel::<WireMessage>(128);
+        let browser_waiters = Arc::new(Mutex::new(HashMap::<Uuid, oneshot::Sender<BrowserWireResponse>>::new()));
+        let decoder = Arc::new(Mutex::new(FrameDecoder::new()));
+        let last_frame_jpeg = Arc::new(Mutex::new(None));
+
+        self.clients.write().await.insert(
+            session_id.clone(),
+            ActiveClientHandle {
+                snapshot: snapshot.clone(),
+                control_tx: control_tx.clone(),
+                browser_waiters: browser_waiters.clone(),
+                last_frame_jpeg: last_frame_jpeg.clone(),
+            },
+        );
+
+        // Save recent peer
+        {
+            let mut cfg = self.config.write().await;
+            let fp = orbidesk_crypto::fingerprint_pubkey(&peer.ed25519_pubkey);
+            if let Some(existing) = cfg.saved_peers.iter_mut().find(|p| p.peer_id == peer.peer_id) {
+                existing.last_connected_ms = Some(now_ms());
+                existing.trusted_fingerprint = Some(fp);
+            } else {
+                cfg.saved_peers.push(SavedPeer {
+                    id: Uuid::new_v4().to_string(),
+                    peer_id: peer.peer_id.clone(),
+                    alias: peer.display_name.clone(),
+                    addr: peer_hint_addr.map(|a| a.to_string()),
+                    favorite: false,
+                    trusted_fingerprint: Some(fp),
+                    last_connected_ms: Some(now_ms()),
+                    default_browser: false,
+                });
+            }
+            let _ = save_config(&cfg);
+        }
+
+        record_audit(
+            "session",
+            "outgoing_connected",
+            &peer.peer_id.to_string(),
+            &format!("mode={} sas={}", peer.transport_mode, peer.sas),
+            "ok",
+            false,
+        );
+
+        // Writer loop
+        let mut w = enc_tx;
+        tokio::spawn(async move {
+            while let Some(msg) = control_rx.recv().await {
+                if w.send_message(&msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Reader loop
+        let core_r = self.clone();
+        let sid_r = session_id.clone();
+        let mut r = enc_rx;
+        tokio::spawn(async move {
+            let mut frames_in_window = 0u32;
+            let mut bytes_in_window = 0usize;
+            let mut win_start = Instant::now();
+            loop {
+                match r.recv_message().await {
+                    Ok(WireMessage::Video(pkt)) => {
+                        frames_in_window += 1;
+                        let pkt_bytes: usize = pkt.tiles.iter().map(|t| t.data.len()).sum();
+                        bytes_in_window += pkt_bytes;
+
+                        if pkt.codec == FrameCodec::JpegFull {
+                            if let Some(tile) = pkt.tiles.first() {
+                                *last_frame_jpeg.lock().await = Some((pkt.frame_id, tile.data.clone()));
+                            }
+                        } else if pkt.codec == FrameCodec::Lz4BgraTiles {
+                            let mut dec = decoder.lock().await;
+                            if dec.apply_lz4_packet(&pkt).is_ok() {
+                                if let Ok(jpg) = dec.to_jpeg(78) {
+                                    *last_frame_jpeg.lock().await = Some((pkt.frame_id, jpg));
+                                }
+                            }
+                        }
+
+                        if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
+                            c.snapshot.last_frame_id = pkt.frame_id;
+                            let elapsed = win_start.elapsed().as_secs_f32();
+                            if elapsed >= 1.0 {
+                                c.snapshot.fps = frames_in_window as f32 / elapsed;
+                                c.snapshot.kbps = (bytes_in_window as f32 * 8.0) / 1000.0 / elapsed;
+                                frames_in_window = 0;
+                                bytes_in_window = 0;
+                                win_start = Instant::now();
+                                let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+                            }
+                        }
+                        let _ = core_r.events_tx.send(CoreEvent::FrameReady {
+                            session_id: sid_r.clone(),
+                            packet: pkt,
+                        });
+                    }
+                    Ok(WireMessage::BrowserRes(res)) => {
+                        if let Some(st) = &res.state {
+                            if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
+                                c.snapshot.remote_browser = st.clone();
+                                let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+                            }
+                        }
+                        if let Some(waiter) = browser_waiters.lock().await.remove(&res.request_id) {
+                            let _ = waiter.send(*res);
+                        }
+                    }
+                    Ok(WireMessage::Control(ControlMessage::PermissionsUpdated { granted })) => {
+                        if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
+                            c.snapshot.permissions = granted;
+                            let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+                        }
+                    }
+                    Ok(WireMessage::Control(ControlMessage::Pong { ts_ms, .. })) => {
+                        let rtt = (now_ms() as u64).saturating_sub(ts_ms) as f32;
+                        if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
+                            c.snapshot.rtt_ms = rtt;
+                        }
+                    }
+                    Ok(WireMessage::Control(ControlMessage::ClipboardUpdate { text })) => {
+                        let _ = set_clipboard_text(&text);
+                    }
+                    Ok(WireMessage::Control(ControlMessage::Disconnect { reason })) => {
+                        core_r.clients.write().await.remove(&sid_r);
+                        let _ = core_r.events_tx.send(CoreEvent::SessionClosed {
+                            session_id: sid_r,
+                            reason,
+                        });
+                        break;
+                    }
+                    Err(e) => {
+                        core_r.clients.write().await.remove(&sid_r);
+                        let _ = core_r.events_tx.send(CoreEvent::SessionClosed {
+                            session_id: sid_r,
+                            reason: e.to_string(),
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(snapshot.clone())));
+        Ok(snapshot)
+    }
+
+    async fn finish_client_handshake<R, W>(
+        &self,
+        mut stream: orbidesk_net::EncryptedStream<R, W>,
+        requested: PermissionSet,
+        auth_proof: AuthProof,
+    ) -> Result<(
+        EncryptedReader<R>,
+        EncryptedWriter<W>,
+        orbidesk_net::RemotePeerIdentity,
+        Vec<MonitorInfo>,
+        PermissionSet,
+        Option<String>,
+    )>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let display_name = self.config.read().await.display_name.clone();
+        stream
+            .send_message(&WireMessage::Control(ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                peer_id: self.peer_id(),
+                display_name,
+                requested_permissions: requested,
+                auth_proof,
+            }))
+            .await?;
+
+        let WireMessage::Control(ControlMessage::SessionDecision {
+            accepted,
+            granted_permissions,
+            reason,
+            monitors,
+        }) = tokio::time::timeout(Duration::from_secs(65), stream.recv_message()).await??
+        else {
+            return Err(anyhow!("expected SessionDecision"));
+        };
+
+        if !accepted {
+            return Err(anyhow!(
+                "{}",
+                reason.unwrap_or_else(|| "connection rejected by remote host".into())
+            ));
+        }
+
+        let key_warning = {
+            let mut cfg = self.config.write().await;
+            match cfg.trusted_peers.verify_or_pin(
+                &stream.peer.peer_id,
+                &stream.peer.display_name,
+                &stream.peer.ed25519_pubkey,
+            ) {
+                Ok(_) => {
+                    let _ = save_config(&cfg);
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        };
+
+        let (r, w, peer) = stream.into_split();
+        Ok((r, w, peer, monitors, granted_permissions, key_warning))
+    }
+
+    pub async fn send_input(&self, session_id: &str, event: InputEvent) -> Result<()> {
+        let tx = self
+            .clients
+            .read()
+            .await
+            .get(session_id)
+            .map(|c| c.control_tx.clone())
+            .ok_or_else(|| anyhow!("client session not found"))?;
+        tx.send(WireMessage::Input(event)).await?;
+        Ok(())
+    }
+
+    pub async fn send_control(&self, session_id: &str, msg: ControlMessage) -> Result<()> {
+        let tx = self
+            .clients
+            .read()
+            .await
+            .get(session_id)
+            .map(|c| c.control_tx.clone())
+            .ok_or_else(|| anyhow!("client session not found"))?;
+        tx.send(WireMessage::Control(msg)).await?;
+        Ok(())
+    }
+
+    pub async fn sync_local_clipboard_to(&self, session_id: &str) -> Result<()> {
+        if let Some(text) = get_clipboard_text() {
+            self.send_control(session_id, ControlMessage::ClipboardUpdate { text })
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_browser_command(
+        &self,
+        session_id: &str,
+        action: BrowserAction,
+        url: Option<String>,
+        selector: Option<String>,
+        element_id: Option<u32>,
+        text: Option<String>,
+        delta_y: Option<i32>,
+    ) -> Result<BrowserWireResponse> {
+        let (tx, waiters) = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            (c.control_tx.clone(), c.browser_waiters.clone())
+        };
+        let req_id = Uuid::new_v4();
+        let (res_tx, res_rx) = oneshot::channel();
+        waiters.lock().await.insert(req_id, res_tx);
+        tx.send(WireMessage::BrowserReq(BrowserWireRequest {
+            request_id: req_id,
+            action,
+            url,
+            selector,
+            element_id,
+            text,
+            delta_y,
+        }))
+        .await?;
+        let res = tokio::time::timeout(Duration::from_secs(12), res_rx)
+            .await
+            .map_err(|_| anyhow!("remote browser command timed out"))??;
+        Ok(res)
+    }
+
+    pub async fn latest_frame_jpeg_b64(&self, session_id: &str) -> Option<(u64, String)> {
+        let lock = {
+            self.clients
+                .read()
+                .await
+                .get(session_id)
+                .map(|c| c.last_frame_jpeg.clone())?
+        };
+        let guard = lock.lock().await;
+        guard
+            .as_ref()
+            .map(|(id, bytes)| (*id, B64.encode(bytes)))
+    }
+
+    pub async fn disconnect_session(&self, session_id: &str) -> Result<()> {
+        if let Some(c) = self.clients.write().await.remove(session_id) {
+            let _ = c
+                .control_tx
+                .send(WireMessage::Control(ControlMessage::Disconnect {
+                    reason: "closed by client".into(),
+                }))
+                .await;
+            let _ = self.events_tx.send(CoreEvent::SessionClosed {
+                session_id: session_id.to_string(),
+                reason: "closed by client".into(),
+            });
+            return Ok(());
+        }
+        if let Some(h) = self.hosts.write().await.remove(session_id) {
+            let _ = h.shutdown.send(true);
+            let _ = self.events_tx.send(CoreEvent::SessionClosed {
+                session_id: session_id.to_string(),
+                reason: "closed by host".into(),
+            });
+            return Ok(());
+        }
+        Err(anyhow!("session not found"))
+    }
+}
