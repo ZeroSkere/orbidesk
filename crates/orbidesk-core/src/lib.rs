@@ -12,6 +12,9 @@ use orbidesk_media::{AdaptiveController, EncoderConfig, FrameDecoder, FrameEncod
 use orbidesk_net::lan::{run_lan_discovery, DiscoveredPeer, LanBeacon, LanRegistry};
 use orbidesk_net::relay_client::{connect_via_relay, join_relay_session, recv_signal, send_signal, RelaySignal};
 use orbidesk_net::transport::{connect_direct, DirectServer};
+use orbidesk_net::ws_relay::{
+    connect_ws_client, is_ws_relay, join_ws_host_tunnel, run_ws_host_signaling,
+};
 use orbidesk_net::{handshake_initiator, handshake_responder, EncryptedReader, EncryptedWriter};
 use orbidesk_platform::{
     active_window_info, get_clipboard_text, set_clipboard_text, spawn_kill_switch, InputInjector,
@@ -208,58 +211,80 @@ impl OrbideskCore {
             }
         });
 
-        // Optional relay registration loop
-        let relay_opt = self.config.read().await.relay_addr.clone();
-        if let Some(relay_str) = relay_opt {
-            if let Ok(relay_addr) = relay_str.parse::<SocketAddr>() {
-                let core_relay = self.clone();
-                tokio::spawn(async move {
-                    core_relay.run_relay_host_loop(relay_addr).await;
-                });
-            }
-        }
+        // Dynamic relay supervisor loop (supports wss:// Cloudflare Workers & host:port TCP relays)
+        let core_relay = self.clone();
+        tokio::spawn(async move {
+            core_relay.run_relay_supervisor_loop().await;
+        });
 
         Ok(actual_port)
     }
 
-    async fn run_relay_host_loop(&self, relay_addr: SocketAddr) {
+    async fn run_relay_supervisor_loop(&self) {
         loop {
-            match TcpStream::connect(relay_addr).await {
-                Ok(mut sig) => {
-                    let _ = sig.set_nodelay(true);
-                    if send_signal(
-                        &mut sig,
-                        &RelaySignal::RegisterHost {
-                            peer_id: self.peer_id(),
-                        },
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        info!("Registered host {} with relay {relay_addr}", self.peer_id());
-                        while let Ok(signal) = recv_signal(&mut sig).await {
-                            if let RelaySignal::IncomingRelay { session_token } = signal {
-                                let c = self.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(data) = join_relay_session(relay_addr, session_token).await {
-                                        let (r, w) = data.into_split();
-                                        if let Err(e) = c
-                                            .handle_incoming_stream(r, w, TransportMode::RelayE2ee)
-                                            .await
-                                        {
-                                            warn!("relay host session ended: {e}");
+            let relay_opt = self.config.read().await.relay_addr.clone();
+            let Some(relay_str) = relay_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            };
+
+            if is_ws_relay(&relay_str) {
+                info!("Connecting host {} to WS relay {relay_str}", self.peer_id());
+                let c_for_tok = self.clone();
+                let r_for_tok = relay_str.clone();
+                let res = run_ws_host_signaling(&relay_str, &self.peer_id(), move |token| {
+                    let c = c_for_tok.clone();
+                    let base = r_for_tok.clone();
+                    tokio::spawn(async move {
+                        match join_ws_host_tunnel(&base, &token).await {
+                            Ok((r, w)) => {
+                                if let Err(e) = c.handle_incoming_stream(r, w, TransportMode::RelayE2ee).await {
+                                    warn!("WS relay host session ended: {e}");
+                                }
+                            }
+                            Err(e) => warn!("WS relay host join failed: {e}"),
+                        }
+                    });
+                })
+                .await;
+                if let Err(e) = res {
+                    tracing::debug!("WS relay {relay_str} disconnected: {e}");
+                }
+            } else if let Ok(mut addrs) = tokio::net::lookup_host(&relay_str).await {
+                if let Some(relay_addr) = addrs.next() {
+                    if let Ok(mut sig) = TcpStream::connect(relay_addr).await {
+                        let _ = sig.set_nodelay(true);
+                        if send_signal(
+                            &mut sig,
+                            &RelaySignal::RegisterHost {
+                                peer_id: self.peer_id(),
+                            },
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            info!("Registered host {} with TCP relay {relay_addr}", self.peer_id());
+                            while let Ok(signal) = recv_signal(&mut sig).await {
+                                if let RelaySignal::IncomingRelay { session_token } = signal {
+                                    let c = self.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(data) = join_relay_session(relay_addr, session_token).await {
+                                            let (r, w) = data.into_split();
+                                            if let Err(e) = c
+                                                .handle_incoming_stream(r, w, TransportMode::RelayE2ee)
+                                                .await
+                                            {
+                                                warn!("relay host session ended: {e}");
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                                }
                             }
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::debug!("relay {relay_addr} unreachable: {e}");
-                }
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
         }
     }
 
@@ -721,9 +746,16 @@ impl OrbideskCore {
             } else {
                 (TransportMode::RelayE2ee, None, Some(pid))
             }
+        } else if target_trim.contains(':') {
+            let resolved = tokio::net::lookup_host(target_trim)
+                .await
+                .ok()
+                .and_then(|mut it| it.next())
+                .ok_or_else(|| anyhow!("could not resolve host '{target_trim}'"))?;
+            (TransportMode::DirectLan, Some(resolved), None)
         } else {
             return Err(anyhow!(
-                "invalid target '{target_trim}': enter a 9-digit Peer ID or IP:port"
+                "invalid target '{target_trim}': enter a 9-digit Peer ID or host:port"
             ));
         };
 
@@ -733,10 +765,19 @@ impl OrbideskCore {
             _ => AuthProof::Interactive,
         };
 
-        let (enc_rx, enc_tx, peer, monitors, granted_perms, key_warning) = match (mode, peer_hint_addr) {
+        type BoxReader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+        type BoxWriter = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+        let (enc_rx, enc_tx, peer, monitors, granted_perms, key_warning): (
+            EncryptedReader<BoxReader>,
+            EncryptedWriter<BoxWriter>,
+            _,
+            _,
+            _,
+            _,
+        ) = match (mode, peer_hint_addr) {
             (TransportMode::DirectLan, Some(addr)) => {
                 let (rx, tx) = connect_direct(addr).await?;
-                let stream = handshake_initiator(rx, tx, &self.identity, &display_name, mode).await?;
+                let stream = handshake_initiator(Box::new(rx) as BoxReader, Box::new(tx) as BoxWriter, &self.identity, &display_name, mode).await?;
                 self.finish_client_handshake(stream, requested, auth_proof).await?
             }
             (_, None) => {
@@ -746,13 +787,24 @@ impl OrbideskCore {
                     .await
                     .relay_addr
                     .clone()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("peer not found on LAN and no relay server configured"))?;
-                let relay_addr: SocketAddr = relay_str.parse()?;
                 let target_pid = peer_id_opt.ok_or_else(|| anyhow!("missing peer id"))?;
-                let tcp = connect_via_relay(relay_addr, &target_pid).await?;
-                let (r, w) = tcp.into_split();
-                let stream = handshake_initiator(r, w, &self.identity, &display_name, TransportMode::RelayE2ee).await?;
-                self.finish_client_handshake(stream, requested, auth_proof).await?
+                if is_ws_relay(&relay_str) {
+                    let (r, w) = connect_ws_client(&relay_str, &target_pid).await?;
+                    let stream = handshake_initiator(Box::new(r) as BoxReader, Box::new(w) as BoxWriter, &self.identity, &display_name, TransportMode::RelayE2ee).await?;
+                    self.finish_client_handshake(stream, requested, auth_proof).await?
+                } else {
+                    let relay_addr = tokio::net::lookup_host(&relay_str)
+                        .await?
+                        .next()
+                        .ok_or_else(|| anyhow!("could not resolve relay '{relay_str}'"))?;
+                    let tcp = connect_via_relay(relay_addr, &target_pid).await?;
+                    let (r, w) = tcp.into_split();
+                    let stream = handshake_initiator(Box::new(r) as BoxReader, Box::new(w) as BoxWriter, &self.identity, &display_name, TransportMode::RelayE2ee).await?;
+                    self.finish_client_handshake(stream, requested, auth_proof).await?
+                }
             }
             _ => return Err(anyhow!("unsupported transport combination")),
         };

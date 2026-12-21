@@ -3,6 +3,7 @@
 pub mod lan;
 pub mod relay_client;
 pub mod transport;
+pub mod ws_relay;
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};

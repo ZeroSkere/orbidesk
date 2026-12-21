@@ -1,0 +1,11 @@
+services:
+  orbidesk-relay:
+    build: .
+    container_name: orbidesk-relay
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "21116:21116"
+    command: ["--bind", "0.0.0.0:21116", "--max-sessions", "1024", "--rate-limit-per-ip", "64"]

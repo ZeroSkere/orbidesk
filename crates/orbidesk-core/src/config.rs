@@ -39,6 +39,9 @@ pub struct AppConfig {
     pub trusted_peers: TrustedPeersStore,
 }
 
+/// Default hosted zero-knowledge WebSocket relay on Cloudflare Workers.
+pub const DEFAULT_RELAY_URL: &str = "wss://orbidesk-relay.carlosdhc03.workers.dev";
+
 impl Default for AppConfig {
     fn default() -> Self {
         let hostname = std::env::var("COMPUTERNAME")
@@ -48,7 +51,7 @@ impl Default for AppConfig {
             display_name: hostname,
             host_port: orbidesk_net::DEFAULT_HOST_PORT,
             allow_incoming: true,
-            relay_addr: None,
+            relay_addr: Some(DEFAULT_RELAY_URL.into()),
             unattended_enabled: false,
             unattended_hash_fallback: None,
             cdp_port: None,

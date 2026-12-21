@@ -114,12 +114,12 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
             Relay & Remote Browser Policy
           </div>
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-            Zero-Knowledge Relay Server (optional, host:port)
+            Zero-Knowledge Relay Server (wss:// URL or host:port)
             <input
               type="text"
               value={relay}
               onChange={(e) => setRelay(e.target.value)}
-              placeholder="e.g. 203.0.113.10:21116"
+              placeholder="wss://orbidesk-relay.carlosdhc03.workers.dev or host:port"
               className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
             />
           </label>

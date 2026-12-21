@@ -212,7 +212,7 @@ export function App() {
                 <StatusDot tone={status.host_listening ? "success" : "warning"} />
                 Ready E2EE
               </span>
-              <span className="text-[var(--text-tertiary)] font-mono-tech">v0.1.0</span>
+              <span className="text-[var(--text-tertiary)] font-mono-tech">v0.1.1</span>
             </div>
             <div className="font-mono-tech text-[12px] text-[var(--text-primary)]">{status.peer_id}</div>
           </div>
