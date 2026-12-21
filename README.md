@@ -1,6 +1,24 @@
-# Orbidesk
+<p align="center">
+  <img src="assets/orbidesk-banner-en.jpg" alt="Orbidesk — E2EE Rust Remote Desktop & Orbiter Browser Bridge" width="760">
+</p>
 
-Open-source, end-to-end encrypted (E2EE) **Rust remote desktop** and **permission-gated remote browser bridge** built for **Orbiter** and **Orbiter Harness**.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/version-v0.1.1-6489F5" alt="v0.1.1">
+  <img src="https://img.shields.io/badge/Rust-100%25%20Native-F97316?logo=rust&logoColor=white" alt="Rust Native">
+  <img src="https://img.shields.io/badge/E2EE-Noise__XX-3FB979" alt="E2EE Noise_XX">
+  <img src="https://img.shields.io/badge/Relay-Cloudflare%20Workers%20%2B%20Docker-181C22" alt="Cloudflare Workers + Docker Relay">
+</p>
+
+<p align="center">
+  <b>Open-source, end-to-end encrypted Rust remote desktop &amp; permission-gated remote browser bridge — built for Orbiter and Orbiter Harness.</b>
+</p>
+
+<p align="center">
+  <b>English</b> · <a href="README.es.md">Español</a>
+</p>
+
+Part of the [**Orbiter Ecosystem**](https://github.com/ZeroSkere/orbiter) (alongside [**Orbiter**](https://github.com/ZeroSkere/orbiter) and [**Orbiter Harness**](https://github.com/ZeroSkere/orbiter-harness)).
 
 - **Fast & Native:** Pure Rust + Windows DXGI Desktop Duplication (with GDI fallback) + hybrid **Crisp Text (LZ4 dirty tiles)** / **Adaptive JPEG** encoder + WebView2 desktop UI (zero Electron).
 - **Secure by Design:** Deterministic 9-digit Peer IDs from **Ed25519**, mutual-authenticated **Noise_XX_25519_ChaChaPoly_BLAKE2s** E2EE over `TCP_NODELAY` or **zero-knowledge `wss://` relay**, **SAS** anti-MITM verification, **TOFU** key pinning, **Argon2id** unattended access, OS Credential Vault storage, and instant **`Esc × 2` kill-switch**.
