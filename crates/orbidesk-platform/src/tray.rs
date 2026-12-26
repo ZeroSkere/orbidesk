@@ -236,6 +236,7 @@ mod imp {
                 }
 
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -243,10 +244,40 @@ mod imp {
                     DispatchMessageW(&msg);
                 }
 
+                TRAY_HWND.store(0, std::sync::atomic::Ordering::SeqCst);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 let _ = DestroyIcon(icon);
             }
         });
+    }
+
+    static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    /// Display a native Windows System Tray balloon/toast notification visible anywhere in the OS.
+    pub fn show_tray_notification(title: &str, body: &str) {
+        let raw = TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
+        if raw == 0 {
+            return;
+        }
+        use windows::Win32::UI::Shell::{NIF_INFO, NIIF_INFO, NIM_MODIFY};
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(raw as *mut c_void),
+            uID: TRAY_UID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (i, ch) in title.encode_utf16().take(63).enumerate() {
+            nid.szInfoTitle[i] = ch;
+        }
+        for (i, ch) in body.encode_utf16().take(255).enumerate() {
+            nid.szInfo[i] = ch;
+        }
+        // SAFETY: `TRAY_HWND` holds the live hidden tray HWND while the tray thread is active.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 }
 
@@ -258,6 +289,8 @@ mod imp {
         F: Fn(TrayAction) + Send + Sync + 'static,
     {
     }
+
+    pub fn show_tray_notification(_title: &str, _body: &str) {}
 }
 
-pub use imp::spawn_tray;
+pub use imp::{show_tray_notification, spawn_tray};

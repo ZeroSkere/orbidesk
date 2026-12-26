@@ -111,7 +111,8 @@ fn main() -> Result<()> {
                     min_tray,
                 ))
             })?;
-            desktop::launch_window(&url, &peer_id, cli.background, minimize_to_tray)
+            let events_rx = core.events_tx.subscribe();
+            desktop::launch_window(&url, &peer_id, cli.background, minimize_to_tray, events_rx)
         }
     }
 }

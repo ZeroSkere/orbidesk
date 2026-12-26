@@ -71,17 +71,22 @@ systemctl --user enable --now orbidesk-host.service
 ```
 
 ### macOS (Apple Silicon / Intel)
+> **Nota de compatibilidad:** En macOS funcionan de forma nativa la **app cliente de escritorio**, el **servidor MCP** (para Claude Code / Claude Desktop / Antigravity), el **almacenamiento de claves en Keychain**, el **portapapeles (`pbcopy`/`pbpaste`)**, **Wake-on-LAN** y el **servidor Relay**. La captura de pantalla como *host* (compartir la pantalla del Mac hacia otro PC) actualmente es exclusiva de Windows.
+
 ```sh
-# Si no tienes herramientas de compilación:
+# Requisitos: Xcode CLI tools + Rust + Node.js (pnpm o npm)
 xcode-select --install
 
-# Instalar relay (o agrega -s -- --all para orbidesk CLI/MCP)
-curl -fsSL https://raw.githubusercontent.com/ZeroSkere/orbidesk/main/install.sh | sh
+# Instalar relay + orbidesk App de escritorio / CLI / MCP
+curl -fsSL https://raw.githubusercontent.com/ZeroSkere/orbidesk/main/install.sh | sh -s -- --all
+
+# Conectar Orbidesk MCP con Claude Code en Mac
+claude mcp add orbidesk -- "$HOME/.cargo/bin/orbidesk" mcp
 
 # Uso rápido
-orbidesk-relay --bind 0.0.0.0:21116
+orbidesk
 orbidesk wake AA:BB:CC:DD:EE:FF --broadcast 192.168.1.255
-orbidesk mcp
+orbidesk-relay --bind 0.0.0.0:21116
 ```
 
 ## Relay Zero-Knowledge con Docker (1 comando)
@@ -104,6 +109,8 @@ npx wrangler secret put RELAY_TOKEN
 ```
 Luego pega el mismo secreto en **Security → Relay Access Token** dentro de Orbidesk.
 
-Ver [SECURITY.md](SECURITY.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md) y [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md).
+Consulta la [**Guía Completa de Configuración del Relay Server**](docs/RELAY_GUIDE.es.md) (también disponible dentro de la app en **Security → Relay Setup Guide**).
+
+Ver [SECURITY.md](SECURITY.md), [SECURITY_AUDIT.md](SECURITY_AUDIT.md), [DESIGN_SYSTEM.md](DESIGN_SYSTEM.md) y [docs/RELAY_GUIDE.es.md](docs/RELAY_GUIDE.es.md).
 
 Licencia: **MIT**.

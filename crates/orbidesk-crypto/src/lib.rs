@@ -251,15 +251,18 @@ impl NoiseHandshake {
             transport,
             sas,
             handshake_hash: hash,
+            key_epoch: 1,
         })
     }
 }
 
-/// Active encrypted Noise_XX session supporting automatic chunking for payloads > 65 KiB.
+/// Active encrypted Noise_XX session supporting automatic chunking for payloads > 65 KiB
+/// and periodic Noise symmetric key ratcheting (`rekey_outgoing` / `rekey_incoming`).
 pub struct NoiseSession {
     transport: TransportState,
     sas: SasCode,
     handshake_hash: Vec<u8>,
+    key_epoch: u64,
 }
 
 impl NoiseSession {
@@ -269,6 +272,24 @@ impl NoiseSession {
 
     pub fn handshake_hash(&self) -> &[u8] {
         &self.handshake_hash
+    }
+
+    pub fn key_epoch(&self) -> u64 {
+        self.key_epoch
+    }
+
+    /// Ratchet the outgoing ChaCha20-Poly1305 transport key forward (Noise Spec §11.3).
+    pub fn rekey_outgoing(&mut self) -> u64 {
+        self.transport.rekey_outgoing();
+        self.key_epoch = self.key_epoch.saturating_add(1);
+        self.key_epoch
+    }
+
+    /// Ratchet the incoming ChaCha20-Poly1305 transport key forward (Noise Spec §11.3).
+    pub fn rekey_incoming(&mut self) -> u64 {
+        self.transport.rekey_incoming();
+        self.key_epoch = self.key_epoch.saturating_add(1);
+        self.key_epoch
     }
 
     /// Sign the handshake hash with an Ed25519 identity to cryptographically bind
@@ -588,5 +609,27 @@ mod tests {
             store.verify_or_pin(&peer_id, "Office PC", &id2.public_key_bytes()),
             Err(CryptoError::KeyMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn noise_rekey_ratchet_roundtrip() {
+        let (mut alice, mut bob) = perform_handshake();
+        assert_eq!(alice.key_epoch(), 1);
+        assert_eq!(bob.key_epoch(), 1);
+
+        let ct1 = alice.encrypt(b"before rekey").unwrap();
+        assert_eq!(bob.decrypt(&ct1).unwrap(), b"before rekey");
+
+        // Synchronized symmetric key ratcheting (Noise Spec §11.3)
+        assert_eq!(alice.rekey_outgoing(), 2);
+        assert_eq!(bob.rekey_incoming(), 2);
+
+        let ct2 = alice.encrypt(b"after rekey epoch 2").unwrap();
+        assert_eq!(bob.decrypt(&ct2).unwrap(), b"after rekey epoch 2");
+
+        // Unsynchronized rekey must fail AEAD authentication
+        alice.rekey_outgoing();
+        let ct3 = alice.encrypt(b"mismatched epoch").unwrap();
+        assert!(bob.decrypt(&ct3).is_err());
     }
 }

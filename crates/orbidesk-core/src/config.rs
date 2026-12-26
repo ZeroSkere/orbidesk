@@ -37,6 +37,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     pub unattended_enabled: bool,
+    /// Granular permissions granted automatically when a remote peer authenticates
+    /// with the Argon2id unattended password. Defaults to `PermissionSet::default_deny()`.
+    #[serde(default)]
+    pub unattended_permissions: PermissionSet,
     /// Argon2id PHC hash stored separately in OS KeyStore when possible;
     /// kept empty on disk if OS KeyStore succeeds.
     #[serde(default)]
@@ -65,6 +69,7 @@ impl Default for AppConfig {
             relay_token: None,
             minimize_to_tray: true,
             unattended_enabled: false,
+            unattended_permissions: PermissionSet::default_deny(),
             unattended_hash_fallback: None,
             cdp_port: None,
             allow_browser_by_default: false,
@@ -97,6 +102,11 @@ pub fn save_config(cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+/// Returns true if the Ed25519 identity secret is stored in the OS Credential Vault.
+pub fn is_identity_in_keystore() -> bool {
+    matches!(KeyStore::load_secret("identity_ed25519"), Ok(Some(_)))
+}
+
 /// Load or generate the persistent Ed25519 identity keypair backed by OS KeyStore.
 pub fn load_or_create_identity() -> Result<IdentityKeypair> {
     if let Ok(Some(bytes)) = KeyStore::load_secret("identity_ed25519") {
@@ -122,13 +132,22 @@ pub fn load_or_create_identity() -> Result<IdentityKeypair> {
     Ok(id)
 }
 
-pub fn save_unattended_hash(cfg: &mut AppConfig, phc_hash: String) -> Result<()> {
+pub fn save_unattended_hash(
+    cfg: &mut AppConfig,
+    phc_hash: String,
+    permissions: Option<PermissionSet>,
+) -> Result<()> {
     if KeyStore::save_secret("unattended_argon2", phc_hash.as_bytes()).is_ok() {
         cfg.unattended_hash_fallback = None;
     } else {
         cfg.unattended_hash_fallback = Some(phc_hash);
     }
     cfg.unattended_enabled = true;
+    if let Some(perms) = permissions {
+        cfg.unattended_permissions = perms;
+    } else if !cfg.unattended_permissions.view_screen {
+        cfg.unattended_permissions = PermissionSet::standard_control();
+    }
     save_config(cfg)
 }
 
@@ -145,6 +164,7 @@ pub fn clear_unattended_hash(cfg: &mut AppConfig) -> Result<()> {
     let _ = KeyStore::delete_secret("unattended_argon2");
     cfg.unattended_hash_fallback = None;
     cfg.unattended_enabled = false;
+    cfg.unattended_permissions = PermissionSet::default_deny();
     save_config(cfg)
 }
 
@@ -155,5 +175,19 @@ pub fn default_requested_permissions(with_browser: bool, view_only: bool) -> Per
         PermissionSet::control_with_browser(Vec::new())
     } else {
         PermissionSet::standard_control()
+    }
+}
+
+pub fn requested_permissions_for_profile(
+    profile: Option<&str>,
+    with_browser: bool,
+    view_only: bool,
+) -> PermissionSet {
+    match profile {
+        Some("it_full") => PermissionSet::full_it_access(Vec::new()),
+        Some("browser") => PermissionSet::control_with_browser(Vec::new()),
+        Some("view") => PermissionSet::view_only(),
+        Some("control") => PermissionSet::standard_control(),
+        _ => default_requested_permissions(with_browser, view_only),
     }
 }

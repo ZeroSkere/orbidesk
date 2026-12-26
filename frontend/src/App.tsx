@@ -7,7 +7,16 @@ import {
   Shield,
   Wifi,
 } from "lucide-react";
-import { apiFetch, AppStatus, AuditEntry, IncomingRequest, PermissionSet, wsUrl } from "./lib/api";
+import {
+  apiFetch,
+  AppStatus,
+  AuditEntry,
+  ConnectProfile,
+  IncomingRequest,
+  PermissionSet,
+  SessionSnapshot,
+  wsUrl,
+} from "./lib/api";
 import { ConnectView } from "./components/ConnectView";
 import { SessionView } from "./components/SessionView";
 import { SecurityView } from "./components/SecurityView";
@@ -17,7 +26,40 @@ import { StatusDot } from "./components/ui";
 
 type NavTab = "connect" | "session" | "security" | "audit";
 
+function StandaloneIncomingPopup({ sessionId }: { sessionId: string }) {
+  const [request, setRequest] = useState<IncomingRequest | null>(null);
+
+  useEffect(() => {
+    void apiFetch<IncomingRequest>(`/api/incoming/${sessionId}`)
+      .then(setRequest)
+      .catch(() => setRequest(null));
+  }, [sessionId]);
+
+  const handleDecision = async (sid: string, granted: PermissionSet | null) => {
+    await apiFetch(`/api/sessions/${sid}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ granted }),
+    });
+    setRequest(null);
+    window.close();
+  };
+
+  return <IncomingModal standalone request={request} onDecision={handleDecision} />;
+}
+
 export function App() {
+  const params = new URLSearchParams(window.location.search);
+  const popupMode = params.get("mode");
+  const popupSessionId = params.get("session_id");
+
+  if (popupMode === "incoming" && popupSessionId) {
+    return <StandaloneIncomingPopup sessionId={popupSessionId} />;
+  }
+
+  return <MainApp />;
+}
+
+function MainApp() {
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [tab, setTab] = useState<NavTab>("connect");
@@ -44,18 +86,36 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [refreshStatus, refreshAudit]);
 
-  // Event stream WebSocket for instant incoming requests & session updates
+  // Event stream WebSocket for instant incoming requests & live session updates
   useEffect(() => {
     const ws = new WebSocket(wsUrl("/ws/events"));
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data as string) as {
           IncomingRequest?: IncomingRequest;
+          IncomingResolved?: { session_id: string };
+          SessionUpdated?: SessionSnapshot;
           SessionClosed?: { session_id: string };
           KillSwitchTriggered?: Record<string, never>;
         };
         if (msg.IncomingRequest) {
           setIncoming(msg.IncomingRequest);
+        }
+        if (msg.IncomingResolved) {
+          setIncoming((cur) =>
+            cur && cur.session_id === msg.IncomingResolved?.session_id ? null : cur,
+          );
+        }
+        if (msg.SessionUpdated) {
+          const updated = msg.SessionUpdated;
+          setStatus((prev) => {
+            if (!prev) return prev;
+            const exists = prev.sessions.some((s) => s.id === updated.id);
+            const sessions = exists
+              ? prev.sessions.map((s) => (s.id === updated.id ? updated : s))
+              : [...prev.sessions, updated];
+            return { ...prev, sessions };
+          });
         }
         if (msg.SessionClosed) {
           setActiveSessionId((cur) => (cur === msg.SessionClosed?.session_id ? null : cur));
@@ -90,21 +150,30 @@ export function App() {
 
   const handleConnect = async (
     target: string,
-    profile: "control" | "view" | "browser",
+    profile: ConnectProfile,
     password?: string,
+    attemptId?: string,
+    signal?: AbortSignal,
   ) => {
     const snap = await apiFetch<{ id: string }>("/api/connect", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         target,
+        attempt_id: attemptId,
+        profile,
         view_only: profile === "view",
-        with_browser: profile === "browser",
+        with_browser: profile === "browser" || profile === "it_full",
         password,
       }),
     });
     await refreshStatus();
     setActiveSessionId(snap.id);
     setTab("session");
+  };
+
+  const handleCancelConnect = async (attemptId: string) => {
+    await apiFetch(`/api/connect/${attemptId}/cancel`, { method: "POST" });
   };
 
   const handleDisconnect = async (sessionId: string) => {
@@ -212,7 +281,7 @@ export function App() {
                 <StatusDot tone={status.host_listening ? "success" : "warning"} />
                 Ready E2EE
               </span>
-              <span className="text-[var(--text-tertiary)] font-mono-tech">v0.2.0</span>
+              <span className="text-[var(--text-tertiary)] font-mono-tech">v{status.version}</span>
             </div>
             <div className="font-mono-tech text-[12px] text-[var(--text-primary)]">{status.peer_id}</div>
           </div>
@@ -229,6 +298,14 @@ export function App() {
           <ConnectView
             status={status}
             onConnect={handleConnect}
+            onCancelConnect={handleCancelConnect}
+            onToggleFavorite={async (id, favorite) => {
+              await apiFetch(`/api/peers/${id}/favorite`, {
+                method: "POST",
+                body: JSON.stringify({ favorite }),
+              });
+              await refreshStatus();
+            }}
             onDeletePeer={async (id) => {
               await apiFetch(`/api/peers/${id}`, { method: "DELETE" });
               await refreshStatus();
@@ -243,7 +320,11 @@ export function App() {
           />
         ) : tab === "session" ? (
           activeSession ? (
-            <SessionView session={activeSession} onDisconnect={handleDisconnect} />
+            <SessionView
+              session={activeSession}
+              onDisconnect={handleDisconnect}
+              onRefresh={refreshStatus}
+            />
           ) : (
             <div className="flex-1 flex items-center justify-center text-[12px] text-[var(--text-tertiary)]">
               No active remote sessions. Connect from the Connect view.

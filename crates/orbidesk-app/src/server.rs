@@ -6,17 +6,19 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::StreamExt;
-use orbidesk_browser::{ExtensionCommandResult};
+use orbidesk_browser::ExtensionCommandResult;
 use orbidesk_core::config::{
-    clear_unattended_hash, default_requested_permissions, save_config, save_unattended_hash,
+    clear_unattended_hash, requested_permissions_for_profile, save_config, save_unattended_hash,
+    DEFAULT_RELAY_URL,
 };
 use orbidesk_core::safety::read_recent_audit;
 use orbidesk_core::{CoreEvent, OrbideskCore};
 use orbidesk_crypto::{generate_random_token_hex, PasswordAuth};
+use orbidesk_media::decompress_lz4_bgra_to_rgba;
 use orbidesk_proto::{
-    BrowserAction, BrowserTabState, CodecMode, ControlMessage, InputEvent, PermissionSet,
+    BrowserAction, BrowserTabState, CodecMode, ControlMessage, FrameCodec, InputEvent,
+    PermissionSet,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -29,7 +31,7 @@ const INDEX_HTML: &str = include_str!("../../../frontend/dist/index.html");
 const APP_JS: &str = include_str!("../../../frontend/dist/assets/app.js");
 const APP_CSS: &str = include_str!("../../../frontend/dist/assets/app.css");
 
-const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -42,17 +44,25 @@ pub fn build_router(state: ServerState) -> Router {
     let api = Router::new()
         .route("/api/status", get(api_status))
         .route("/api/connect", post(api_connect))
+        .route("/api/connect/:attempt_id/cancel", post(api_cancel_connect))
+        .route("/api/incoming/:id", get(api_get_incoming))
         .route("/api/wake", post(api_wake))
         .route("/api/peers/:id", delete(api_delete_peer))
         .route("/api/peers/:id/mac", post(api_set_peer_mac))
+        .route("/api/peers/:id/favorite", post(api_toggle_favorite))
+        .route("/api/peers/:id/alias", post(api_set_peer_alias))
         .route("/api/sessions/:id/disconnect", post(api_disconnect))
         .route("/api/sessions/:id/approve", post(api_approve))
         .route("/api/sessions/:id/permissions", post(api_update_permissions))
         .route("/api/sessions/:id/quality", post(api_quality))
         .route("/api/sessions/:id/monitor", post(api_monitor))
+        .route("/api/sessions/:id/audio", post(api_audio))
+        .route("/api/sessions/:id/rekey", post(api_rekey))
+        .route("/api/sessions/:id/verify-sas", post(api_verify_sas))
         .route("/api/sessions/:id/clipboard", post(api_clipboard))
         .route("/api/sessions/:id/browser", post(api_remote_browser))
         .route("/api/security/settings", post(api_security_settings))
+        .route("/api/security/health", get(api_security_health))
         .route(
             "/api/security/unattended",
             post(api_set_unattended).delete(api_disable_unattended),
@@ -179,6 +189,7 @@ async fn serve_css() -> Response {
 async fn api_status(State(state): State<ServerState>) -> Json<Value> {
     let cfg = state.core.config.read().await.clone();
     Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "peer_id": state.core.peer_id(),
         "display_name": cfg.display_name,
         "pubkey_fingerprint": state.core.pubkey_fingerprint(),
@@ -189,8 +200,11 @@ async fn api_status(State(state): State<ServerState>) -> Json<Value> {
         "start_on_boot": orbidesk_platform::autostart::is_autostart_enabled(),
         "minimize_to_tray": cfg.minimize_to_tray,
         "relay_addr": cfg.relay_addr,
+        "relay_status": state.core.relay_status().await,
+        "default_relay_url": DEFAULT_RELAY_URL,
         "has_relay_token": cfg.relay_token.as_deref().is_some_and(|s| !s.is_empty()),
         "unattended_enabled": cfg.unattended_enabled,
+        "unattended_permissions": cfg.unattended_permissions,
         "cdp_port": cfg.cdp_port,
         "allow_browser_by_default": cfg.allow_browser_by_default,
         "browser_allowed_domains": cfg.browser_allowed_domains,
@@ -198,6 +212,7 @@ async fn api_status(State(state): State<ServerState>) -> Json<Value> {
         "saved_peers": cfg.saved_peers,
         "lan_peers": state.core.list_lan_peers().await,
         "sessions": state.core.list_sessions().await,
+        "pending_incoming": state.core.list_pending_incoming().await,
     }))
 }
 
@@ -242,8 +257,55 @@ async fn api_set_peer_mac(
 }
 
 #[derive(Deserialize)]
+struct FavoriteBody {
+    favorite: Option<bool>,
+}
+
+async fn api_toggle_favorite(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<FavoriteBody>,
+) -> Response {
+    let mut cfg = state.core.config.write().await;
+    if let Some(peer) = cfg.saved_peers.iter_mut().find(|p| p.id == id) {
+        peer.favorite = body.favorite.unwrap_or(!peer.favorite);
+        let fav = peer.favorite;
+        let _ = save_config(&cfg);
+        return Json(json!({ "ok": true, "favorite": fav })).into_response();
+    }
+    (StatusCode::NOT_FOUND, "peer not found").into_response()
+}
+
+#[derive(Deserialize)]
+struct AliasBody {
+    alias: String,
+}
+
+async fn api_set_peer_alias(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<AliasBody>,
+) -> Response {
+    let cleaned = body.alias.trim().to_string();
+    if cleaned.is_empty() {
+        return (StatusCode::BAD_REQUEST, "alias cannot be empty").into_response();
+    }
+    let mut cfg = state.core.config.write().await;
+    if let Some(peer) = cfg.saved_peers.iter_mut().find(|p| p.id == id) {
+        peer.alias = cleaned;
+        let _ = save_config(&cfg);
+        return Json(json!({ "ok": true })).into_response();
+    }
+    (StatusCode::NOT_FOUND, "peer not found").into_response()
+}
+
+#[derive(Deserialize)]
 struct ConnectBody {
     target: String,
+    #[serde(default)]
+    attempt_id: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
     #[serde(default)]
     view_only: bool,
     #[serde(default)]
@@ -256,14 +318,36 @@ async fn api_connect(
     State(state): State<ServerState>,
     Json(body): Json<ConnectBody>,
 ) -> Response {
-    let perms = default_requested_permissions(body.with_browser, body.view_only);
+    let perms = requested_permissions_for_profile(
+        body.profile.as_deref(),
+        body.with_browser,
+        body.view_only,
+    );
     match state
         .core
-        .connect_to(&body.target, perms, body.password)
+        .connect_to_cancellable(body.attempt_id, &body.target, perms, body.password)
         .await
     {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
+async fn api_cancel_connect(
+    State(state): State<ServerState>,
+    AxPath(attempt_id): AxPath<String>,
+) -> Response {
+    let cancelled = state.core.cancel_outgoing(&attempt_id).await;
+    Json(json!({ "ok": true, "cancelled": cancelled })).into_response()
+}
+
+async fn api_get_incoming(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    match state.core.get_pending_incoming(&id).await {
+        Some(req) => Json(req).into_response(),
+        None => (StatusCode::NOT_FOUND, "incoming request not found").into_response(),
     }
 }
 
@@ -370,6 +454,46 @@ async fn api_monitor(
     }
 }
 
+#[derive(Deserialize)]
+struct AudioBody {
+    enabled: bool,
+}
+
+async fn api_audio(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<AudioBody>,
+) -> Response {
+    match state
+        .core
+        .send_control(&id, ControlMessage::SetAudio { enabled: body.enabled })
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+async fn api_rekey(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    match state.core.rekey_session(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+async fn api_verify_sas(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    match state.core.mark_sas_verified(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
 async fn api_clipboard(
     State(state): State<ServerState>,
     AxPath(id): AxPath<String>,
@@ -436,6 +560,8 @@ struct SecuritySettingsBody {
     allow_browser_by_default: Option<bool>,
     #[serde(default)]
     browser_allowed_domains: Option<Vec<String>>,
+    #[serde(default)]
+    unattended_permissions: Option<PermissionSet>,
 }
 
 async fn api_security_settings(
@@ -469,36 +595,59 @@ async fn api_security_settings(
     if let Some(v) = body.browser_allowed_domains {
         cfg.browser_allowed_domains = v;
     }
+    if let Some(v) = body.unattended_permissions {
+        cfg.unattended_permissions = v;
+    }
     if let Err(e) = save_config(&cfg) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     Json(json!({ "ok": true })).into_response()
 }
 
+async fn api_security_health(State(state): State<ServerState>) -> Json<Value> {
+    let report = state.core.security_health_report().await;
+    Json(json!(report))
+}
+
 #[derive(Deserialize)]
 struct UnattendedBody {
-    password: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    permissions: Option<PermissionSet>,
 }
 
 async fn api_set_unattended(
     State(state): State<ServerState>,
     Json(body): Json<UnattendedBody>,
 ) -> Response {
-    if body.password.len() < 8 {
-        return (
-            StatusCode::BAD_REQUEST,
-            "password must be at least 8 characters",
-        )
-            .into_response();
-    }
-    let Ok(hash) = PasswordAuth::hash_password(&body.password) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to hash password").into_response();
-    };
     let mut cfg = state.core.config.write().await;
-    if let Err(e) = save_unattended_hash(&mut cfg, hash) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    if let Some(pw) = body.password.filter(|p| !p.is_empty()) {
+        if pw.len() < 8 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "password must be at least 8 characters",
+            )
+                .into_response();
+        }
+        let Ok(hash) = PasswordAuth::hash_password(&pw) else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to hash password").into_response();
+        };
+        if let Err(e) = save_unattended_hash(&mut cfg, hash, body.permissions) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+        return Json(json!({ "ok": true })).into_response();
     }
-    Json(json!({ "ok": true })).into_response()
+
+    if let Some(perms) = body.permissions {
+        cfg.unattended_permissions = perms;
+        if let Err(e) = save_config(&cfg) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+        return Json(json!({ "ok": true })).into_response();
+    }
+
+    (StatusCode::BAD_REQUEST, "provide a password (min 8 chars) or permissions").into_response()
 }
 
 async fn api_disable_unattended(State(state): State<ServerState>) -> Response {
@@ -542,7 +691,7 @@ async fn ws_events(
     ws.on_upgrade(move |mut socket: WebSocket| async move {
         let mut rx = state.core.events_tx.subscribe();
         while let Ok(ev) = rx.recv().await {
-            if matches!(ev, CoreEvent::FrameReady { .. }) {
+            if matches!(ev, CoreEvent::FrameReady { .. } | CoreEvent::AudioReady { .. }) {
                 continue;
             }
             if let Ok(text) = serde_json::to_string(&ev) {
@@ -554,6 +703,10 @@ async fn ws_events(
     })
 }
 
+/// Binary WebSocket session stream (zero Base64 / JSON overhead for Video & Audio):
+/// - `0x01` Video: `[0x01][codec: u8 (0=JpegFull,1=JpegTiles,2=RgbaTiles)][w:u32][h:u32][tiles:u32]`
+///   followed by `[x:u32][y:u32][tw:u32][th:u32][len:u32][bytes]` per tile
+/// - `0x02` Audio: `[0x02][sample_rate:u32][channels:u16][pcm_i16_le bytes...]`
 async fn ws_session(
     State(state): State<ServerState>,
     AxPath(session_id): AxPath<String>,
@@ -571,34 +724,59 @@ async fn ws_session(
                 ev = rx.recv() => {
                     match ev {
                         Ok(CoreEvent::FrameReady { session_id: sid, packet }) if sid == session_id => {
-                            let tiles: Vec<Value> = packet
-                                .tiles
-                                .iter()
-                                .map(|t| {
-                                    json!({
-                                        "x": t.x,
-                                        "y": t.y,
-                                        "width": t.width,
-                                        "height": t.height,
-                                        "b64": B64.encode(&t.data),
-                                    })
-                                })
-                                .collect();
-                            let payload = json!({
-                                "type": "frame",
-                                "frame_id": packet.frame_id,
-                                "width": packet.width,
-                                "height": packet.height,
-                                "codec": packet.codec,
-                                "tiles": tiles,
-                            });
-                            if socket.send(Message::Text(payload.to_string())).await.is_err() {
+                            let codec_byte: u8 = match packet.codec {
+                                FrameCodec::JpegFull => 0,
+                                FrameCodec::JpegTiles => 1,
+                                FrameCodec::Lz4BgraTiles => 2,
+                            };
+                            let mut decoded_tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = Vec::with_capacity(packet.tiles.len());
+                            let mut est_size = 14usize;
+                            for t in packet.tiles {
+                                let data = if packet.codec == FrameCodec::Lz4BgraTiles {
+                                    match decompress_lz4_bgra_to_rgba(&t.data) {
+                                        Ok(rgba) => rgba,
+                                        Err(_) => continue,
+                                    }
+                                } else {
+                                    t.data
+                                };
+                                est_size += 20 + data.len();
+                                decoded_tiles.push((t.x, t.y, t.width, t.height, data));
+                            }
+                            let mut buf = Vec::with_capacity(est_size);
+                            buf.push(0x01u8);
+                            buf.push(codec_byte);
+                            buf.extend_from_slice(&packet.width.to_be_bytes());
+                            buf.extend_from_slice(&packet.height.to_be_bytes());
+                            buf.extend_from_slice(&(decoded_tiles.len() as u32).to_be_bytes());
+                            for (x, y, w, h, data) in decoded_tiles {
+                                buf.extend_from_slice(&x.to_be_bytes());
+                                buf.extend_from_slice(&y.to_be_bytes());
+                                buf.extend_from_slice(&w.to_be_bytes());
+                                buf.extend_from_slice(&h.to_be_bytes());
+                                buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                                buf.extend_from_slice(&data);
+                            }
+                            if socket.send(Message::Binary(buf)).await.is_err() {
                                 break;
+                            }
+                        }
+                        Ok(CoreEvent::AudioReady { session_id: sid, packet }) if sid == session_id => {
+                            if let Ok(pcm) = lz4_flex::decompress_size_prepended(&packet.pcm_lz4) {
+                                let mut buf = Vec::with_capacity(7 + pcm.len());
+                                buf.push(0x02u8);
+                                buf.extend_from_slice(&packet.sample_rate.to_be_bytes());
+                                buf.extend_from_slice(&packet.channels.to_be_bytes());
+                                buf.extend_from_slice(&pcm);
+                                if socket.send(Message::Binary(buf)).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         Ok(CoreEvent::SessionClosed { session_id: sid, .. }) if sid == session_id => {
                             break;
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(_) => break,
                         _ => {}
                     }

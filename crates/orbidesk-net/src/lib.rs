@@ -9,13 +9,24 @@ pub mod ws_relay;
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use orbidesk_crypto::{IdentityKeypair, NoiseHandshake, NoiseSession, SasCode};
-use orbidesk_proto::{decode_message, PeerId, TransportMode, WireMessage, MAX_FRAME_BYTES};
+use orbidesk_proto::{
+    decode_wire_binary, encode_wire_binary, PeerId, TransportMode, WireMessage, MAX_FRAME_BYTES,
+};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const DEFAULT_HOST_PORT: u16 = 21118;
 pub const DEFAULT_RELAY_PORT: u16 = 21116;
 pub const DEFAULT_LAN_DISCOVERY_PORT: u16 = 21119;
+
+/// Automatic peer-to-peer Noise key rotation thresholds (whichever comes first).
+pub const REKEY_INTERVAL: Duration = Duration::from_secs(300); // 5 minutes
+pub const REKEY_BYTE_LIMIT: u64 = 64 * 1024 * 1024; // 64 MiB
+
+const OUTER_FRAME_DATA: u8 = 0x00;
+const OUTER_FRAME_REKEY: u8 = 0x01;
+const REKEY_SENTINEL: &[u8] = b"ORBIDESK_REKEY_V1";
 
 /// Identity binding payload exchanged inside the encrypted Noise_XX transport
 /// immediately after the 3-message handshake finishes.
@@ -36,7 +47,7 @@ pub struct RemotePeerIdentity {
     pub transport_mode: TransportMode,
 }
 
-/// Encrypted framed channel over any async byte stream (QUIC bi-stream or blind TCP relay).
+/// Encrypted framed channel over any async byte stream (direct TCP or blind E2EE relay).
 pub struct EncryptedStream<R, W> {
     reader: R,
     writer: W,
@@ -51,15 +62,39 @@ where
     W: AsyncWrite + Unpin,
 {
     pub async fn send_message(&mut self, msg: &WireMessage) -> Result<()> {
-        let plain = serde_json::to_vec(msg)?;
+        let plain = encode_wire_binary(msg)?;
         let ct = self.tx_noise.encrypt(&plain)?;
-        write_raw_frame(&mut self.writer, &ct).await
+        let mut frame = Vec::with_capacity(1 + ct.len());
+        frame.push(OUTER_FRAME_DATA);
+        frame.extend_from_slice(&ct);
+        write_raw_frame(&mut self.writer, &frame).await
     }
 
     pub async fn recv_message(&mut self) -> Result<WireMessage> {
-        let ct = read_raw_frame(&mut self.reader).await?;
-        let plain = self.rx_noise.decrypt(&ct)?;
-        Ok(decode_message(&plain)?)
+        loop {
+            let raw = read_raw_frame(&mut self.reader).await?;
+            if raw.is_empty() {
+                return Err(anyhow!("empty encrypted frame"));
+            }
+            match raw[0] {
+                OUTER_FRAME_REKEY => {
+                    let plain = self.rx_noise.decrypt(&raw[1..])?;
+                    if plain != REKEY_SENTINEL {
+                        return Err(anyhow!("invalid rekey sentinel"));
+                    }
+                    self.rx_noise.rekey_incoming();
+                }
+                OUTER_FRAME_DATA => {
+                    let plain = self.rx_noise.decrypt(&raw[1..])?;
+                    return Ok(decode_wire_binary(&plain)?);
+                }
+                _ => {
+                    // Backwards-compatibility fallback for pre-v0.3 unprefixed Noise frames
+                    let plain = self.rx_noise.decrypt(&raw)?;
+                    return Ok(decode_wire_binary(&plain)?);
+                }
+            }
+        }
     }
 
     pub fn into_split(self) -> (EncryptedReader<R>, EncryptedWriter<W>, RemotePeerIdentity) {
@@ -71,6 +106,8 @@ where
             EncryptedWriter {
                 writer: self.writer,
                 noise: self.tx_noise,
+                bytes_since_rekey: 0,
+                last_rekey: Instant::now(),
             },
             self.peer,
         )
@@ -83,23 +120,78 @@ pub struct EncryptedReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> EncryptedReader<R> {
+    pub fn key_epoch(&self) -> u64 {
+        self.noise.key_epoch()
+    }
+
     pub async fn recv_message(&mut self) -> Result<WireMessage> {
-        let ct = read_raw_frame(&mut self.reader).await?;
-        let plain = self.noise.decrypt(&ct)?;
-        Ok(decode_message(&plain)?)
+        loop {
+            let raw = read_raw_frame(&mut self.reader).await?;
+            if raw.is_empty() {
+                return Err(anyhow!("empty encrypted frame"));
+            }
+            match raw[0] {
+                OUTER_FRAME_REKEY => {
+                    let plain = self.noise.decrypt(&raw[1..])?;
+                    if plain != REKEY_SENTINEL {
+                        return Err(anyhow!("invalid rekey sentinel"));
+                    }
+                    self.noise.rekey_incoming();
+                }
+                OUTER_FRAME_DATA => {
+                    let plain = self.noise.decrypt(&raw[1..])?;
+                    return Ok(decode_wire_binary(&plain)?);
+                }
+                _ => {
+                    let plain = self.noise.decrypt(&raw)?;
+                    return Ok(decode_wire_binary(&plain)?);
+                }
+            }
+        }
     }
 }
 
 pub struct EncryptedWriter<W> {
     writer: W,
     noise: NoiseSession,
+    bytes_since_rekey: u64,
+    last_rekey: Instant,
 }
 
 impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
-    pub async fn send_message(&mut self, msg: &WireMessage) -> Result<()> {
-        let plain = serde_json::to_vec(msg)?;
+    pub fn key_epoch(&self) -> u64 {
+        self.noise.key_epoch()
+    }
+
+    /// Perform an immediate synchronized Noise key rotation on the outgoing cipherstate.
+    /// Returns the new key epoch.
+    pub async fn rekey_now(&mut self) -> Result<u64> {
+        let ct = self.noise.encrypt(REKEY_SENTINEL)?;
+        let mut frame = Vec::with_capacity(1 + ct.len());
+        frame.push(OUTER_FRAME_REKEY);
+        frame.extend_from_slice(&ct);
+        write_raw_frame(&mut self.writer, &frame).await?;
+        let epoch = self.noise.rekey_outgoing();
+        self.bytes_since_rekey = 0;
+        self.last_rekey = Instant::now();
+        Ok(epoch)
+    }
+
+    /// Send an encrypted `WireMessage`, automatically rotating session keys when the
+    /// time or byte threshold is reached. Returns `Some(new_epoch)` if a rekey occurred.
+    pub async fn send_message(&mut self, msg: &WireMessage) -> Result<Option<u64>> {
+        let mut rotated = None;
+        if self.bytes_since_rekey >= REKEY_BYTE_LIMIT || self.last_rekey.elapsed() >= REKEY_INTERVAL {
+            rotated = Some(self.rekey_now().await?);
+        }
+        let plain = encode_wire_binary(msg)?;
+        self.bytes_since_rekey = self.bytes_since_rekey.saturating_add(plain.len() as u64);
         let ct = self.noise.encrypt(&plain)?;
-        write_raw_frame(&mut self.writer, &ct).await
+        let mut frame = Vec::with_capacity(1 + ct.len());
+        frame.push(OUTER_FRAME_DATA);
+        frame.extend_from_slice(&ct);
+        write_raw_frame(&mut self.writer, &frame).await?;
+        Ok(rotated)
     }
 }
 
@@ -325,5 +417,29 @@ mod tests {
             }
             _ => panic!("expected Hello"),
         }
+
+        // Split streams and test synchronized on-demand rekeying
+        let (_a_rx, mut a_tx, _) = s_a.into_split();
+        let (mut b_rx, _b_tx, _) = s_b.into_split();
+        assert_eq!(a_tx.key_epoch(), 1);
+        assert_eq!(b_rx.key_epoch(), 1);
+
+        let new_epoch = a_tx.rekey_now().await.unwrap();
+        assert_eq!(new_epoch, 2);
+        a_tx.send_message(&WireMessage::Control(ControlMessage::Ping {
+            seq: 99,
+            ts_ms: 1234,
+        }))
+        .await
+        .unwrap();
+
+        match b_rx.recv_message().await.unwrap() {
+            WireMessage::Control(ControlMessage::Ping { seq, ts_ms }) => {
+                assert_eq!(seq, 99);
+                assert_eq!(ts_ms, 1234);
+            }
+            _ => panic!("expected Ping after rekey"),
+        }
+        assert_eq!(b_rx.key_epoch(), 2);
     }
 }

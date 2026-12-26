@@ -78,7 +78,8 @@ impl FrameEncoder {
             let mut src_buf = bgra[..(width as usize * height as usize * 4)].to_vec();
             let src = Image::from_slice_u8(width, height, &mut src_buf, PixelType::U8x4)?;
             let mut dst = Image::new(scaled_w, scaled_h, PixelType::U8x4);
-            let opts = ResizeOptions::new().resize_alg(ResizeAlg::Nearest);
+            let opts = ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear));
             self.resizer.resize(&src, &mut dst, &opts)?;
             owned_scaled = dst.into_vec();
             &owned_scaled
@@ -245,6 +246,7 @@ impl FrameDecoder {
 #[derive(Debug, Clone)]
 pub struct AdaptiveController {
     pub target_fps: u8,
+    pub max_fps: u8,
     pub jpeg_quality: u8,
 }
 
@@ -252,21 +254,39 @@ impl Default for AdaptiveController {
     fn default() -> Self {
         Self {
             target_fps: 30,
-            jpeg_quality: 75,
+            max_fps: 60,
+            jpeg_quality: 78,
         }
     }
 }
 
 impl AdaptiveController {
+    pub fn set_limits(&mut self, max_fps: u8, base_quality: u8) {
+        self.max_fps = max_fps.clamp(10, 60);
+        self.target_fps = self.target_fps.min(self.max_fps).max(10);
+        self.jpeg_quality = base_quality.clamp(35, 95);
+    }
+
     pub fn update(&mut self, rtt_ms: f64, encode_ms: f64) {
         if rtt_ms > 180.0 || encode_ms > 45.0 {
             self.target_fps = (self.target_fps.saturating_sub(5)).max(10);
             self.jpeg_quality = (self.jpeg_quality.saturating_sub(8)).max(45);
-        } else if rtt_ms < 40.0 && encode_ms < 14.0 {
-            self.target_fps = (self.target_fps.saturating_add(5)).min(60);
-            self.jpeg_quality = (self.jpeg_quality.saturating_add(3)).min(88);
+        } else if rtt_ms < 45.0 && encode_ms < 16.0 {
+            self.target_fps = (self.target_fps.saturating_add(5)).min(self.max_fps);
+            self.jpeg_quality = (self.jpeg_quality.saturating_add(3)).min(90);
         }
     }
+}
+
+/// Decompress an LZ4-compressed BGRA tile into tightly-packed RGBA bytes for browser Canvas `ImageData`.
+pub fn decompress_lz4_bgra_to_rgba(lz4_data: &[u8]) -> Result<Vec<u8>> {
+    let mut buf = lz4_flex::decompress_size_prepended(lz4_data)
+        .map_err(|e| anyhow!("lz4 tile decompress failed: {e}"))?;
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2); // BGRA -> RGBA
+        px[3] = 255;
+    }
+    Ok(buf)
 }
 
 pub fn bgra_to_rgb(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {

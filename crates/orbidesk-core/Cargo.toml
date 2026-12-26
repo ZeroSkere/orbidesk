@@ -11,6 +11,7 @@ anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+lz4_flex.workspace = true
 orbidesk-browser = { path = "../orbidesk-browser" }
 orbidesk-crypto = { path = "../orbidesk-crypto" }
 orbidesk-media = { path = "../orbidesk-media" }

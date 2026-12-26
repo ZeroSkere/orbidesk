@@ -3,10 +3,13 @@ export interface PermissionSet {
   input_control: boolean;
   clipboard: boolean;
   file_transfer: boolean;
+  audio: boolean;
   remote_browser: boolean;
   elevated_uac: boolean;
   browser_allowed_domains: string[];
 }
+
+export type ConnectProfile = "control" | "view" | "browser" | "it_full";
 
 export interface MonitorInfo {
   index: number;
@@ -49,6 +52,11 @@ export interface SessionSnapshot {
   direction: "outgoing" | "incoming";
   transport_mode: "DirectLan" | "DirectP2p" | "RelayE2ee";
   sas_code: string;
+  peer_fingerprint: string;
+  sas_verified: boolean;
+  key_epoch: number;
+  last_rekey_ms?: number | null;
+  audio_enabled: boolean;
   status: string;
   permissions: PermissionSet;
   monitors: MonitorInfo[];
@@ -103,7 +111,23 @@ export interface AuditEntry {
   status: string;
 }
 
+export interface SecurityCheckItem {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+}
+
+export interface SecurityHealthReport {
+  overall: "healthy" | "warning" | "critical";
+  score: number;
+  max_score: number;
+  checks: SecurityCheckItem[];
+  checked_at_ms: number;
+}
+
 export interface AppStatus {
+  version: string;
   peer_id: string;
   display_name: string;
   pubkey_fingerprint: string;
@@ -114,8 +138,11 @@ export interface AppStatus {
   start_on_boot: boolean;
   minimize_to_tray: boolean;
   relay_addr: string | null;
+  relay_status: "connected" | "connecting" | "offline" | "disabled";
+  default_relay_url: string;
   has_relay_token: boolean;
   unattended_enabled: boolean;
+  unattended_permissions: PermissionSet;
   cdp_port: number | null;
   allow_browser_by_default: boolean;
   browser_allowed_domains: string[];
@@ -123,6 +150,7 @@ export interface AppStatus {
   saved_peers: SavedPeer[];
   lan_peers: DiscoveredPeer[];
   sessions: SessionSnapshot[];
+  pending_incoming: IncomingRequest[];
 }
 
 export function getAuthToken(): string {
@@ -157,4 +185,13 @@ export function formatTransport(mode: SessionSnapshot["transport_mode"]): string
   if (mode === "DirectLan") return "Direct LAN";
   if (mode === "DirectP2p") return "Direct P2P";
   return "Relay E2EE";
+}
+
+export function formatRelativeTime(tsMs?: number | null): string {
+  if (!tsMs) return "Never";
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return "Just now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
 }

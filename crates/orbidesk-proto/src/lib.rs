@@ -95,6 +95,7 @@ pub enum StreamKind {
     Input = 2,
     Browser = 3,
     File = 4,
+    Audio = 5,
 }
 
 impl StreamKind {
@@ -105,6 +106,7 @@ impl StreamKind {
             2 => Some(Self::Input),
             3 => Some(Self::Browser),
             4 => Some(Self::File),
+            5 => Some(Self::Audio),
             _ => None,
         }
     }
@@ -117,6 +119,9 @@ pub struct PermissionSet {
     pub input_control: bool,
     pub clipboard: bool,
     pub file_transfer: bool,
+    /// Remote system audio streaming (destination PC loopback).
+    #[serde(default)]
+    pub audio: bool,
     /// Remote browser automation for Orbiter — MUST default to false.
     #[serde(default)]
     pub remote_browser: bool,
@@ -141,6 +146,7 @@ impl PermissionSet {
             input_control: false,
             clipboard: false,
             file_transfer: false,
+            audio: false,
             remote_browser: false,
             elevated_uac: false,
             browser_allowed_domains: Vec::new(),
@@ -160,6 +166,7 @@ impl PermissionSet {
             input_control: true,
             clipboard: true,
             file_transfer: false,
+            audio: true,
             remote_browser: false,
             elevated_uac: false,
             browser_allowed_domains: Vec::new(),
@@ -172,8 +179,24 @@ impl PermissionSet {
             input_control: true,
             clipboard: true,
             file_transfer: false,
+            audio: true,
             remote_browser: true,
             elevated_uac: false,
+            browser_allowed_domains: allowed_domains,
+        }
+    }
+
+    /// Explicit opt-in preset for IT / unattended server administration.
+    /// Never used as a default; must be explicitly enabled by the host administrator.
+    pub fn full_it_access(allowed_domains: Vec<String>) -> Self {
+        Self {
+            view_screen: true,
+            input_control: true,
+            clipboard: true,
+            file_transfer: true,
+            audio: true,
+            remote_browser: true,
+            elevated_uac: true,
             browser_allowed_domains: allowed_domains,
         }
     }
@@ -190,6 +213,7 @@ impl PermissionSet {
             input_control: self.input_control && granted.input_control,
             clipboard: self.clipboard && granted.clipboard,
             file_transfer: self.file_transfer && granted.file_transfer,
+            audio: self.audio && granted.audio,
             remote_browser: self.remote_browser && granted.remote_browser,
             elevated_uac: self.elevated_uac && granted.elevated_uac,
             browser_allowed_domains: domains,
@@ -291,6 +315,12 @@ pub enum ControlMessage {
     ClipboardUpdate {
         text: String,
     },
+    SetAudio {
+        enabled: bool,
+    },
+    RekeyNotice {
+        epoch: u64,
+    },
     Ping {
         seq: u64,
         ts_ms: u64,
@@ -322,6 +352,16 @@ pub struct VideoFramePacket {
     pub codec: FrameCodec,
     pub tiles: Vec<DirtyTile>,
     pub is_keyframe: bool,
+    pub captured_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioFramePacket {
+    pub seq: u64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// LZ4 size-prepended little-endian i16 PCM audio samples.
+    pub pcm_lz4: Vec<u8>,
     pub captured_ms: u64,
 }
 
@@ -433,10 +473,178 @@ pub struct FileChunk {
 pub enum WireMessage {
     Control(ControlMessage),
     Video(VideoFramePacket),
+    Audio(AudioFramePacket),
     Input(InputEvent),
     BrowserReq(BrowserWireRequest),
     BrowserRes(Box<BrowserWireResponse>),
     File(FileChunk),
+}
+
+const WIRE_TAG_JSON: u8 = 0x01;
+const WIRE_TAG_VIDEO_BIN: u8 = 0x02;
+const WIRE_TAG_AUDIO_BIN: u8 = 0x03;
+
+/// Encode a `WireMessage` using compact binary framing for Video/Audio packets
+/// (eliminating ~3.5x JSON array overhead on pixel/PCM buffers) and JSON for control messages.
+pub fn encode_wire_binary(msg: &WireMessage) -> Result<Vec<u8>, ProtoError> {
+    match msg {
+        WireMessage::Video(pkt) => {
+            let tiles_bytes: usize = pkt.tiles.iter().map(|t| 20 + t.data.len()).sum();
+            let total = 1 + 8 + 4 + 4 + 4 + 1 + 1 + 8 + 4 + tiles_bytes;
+            if total > MAX_FRAME_BYTES {
+                return Err(ProtoError::FrameTooLarge(total));
+            }
+            let mut out = Vec::with_capacity(total);
+            out.push(WIRE_TAG_VIDEO_BIN);
+            out.extend_from_slice(&pkt.frame_id.to_be_bytes());
+            out.extend_from_slice(&pkt.monitor_index.to_be_bytes());
+            out.extend_from_slice(&pkt.width.to_be_bytes());
+            out.extend_from_slice(&pkt.height.to_be_bytes());
+            let codec_byte = match pkt.codec {
+                FrameCodec::JpegFull => 0u8,
+                FrameCodec::JpegTiles => 1u8,
+                FrameCodec::Lz4BgraTiles => 2u8,
+            };
+            out.push(codec_byte);
+            out.push(u8::from(pkt.is_keyframe));
+            out.extend_from_slice(&pkt.captured_ms.to_be_bytes());
+            out.extend_from_slice(&(pkt.tiles.len() as u32).to_be_bytes());
+            for tile in &pkt.tiles {
+                out.extend_from_slice(&tile.x.to_be_bytes());
+                out.extend_from_slice(&tile.y.to_be_bytes());
+                out.extend_from_slice(&tile.width.to_be_bytes());
+                out.extend_from_slice(&tile.height.to_be_bytes());
+                out.extend_from_slice(&(tile.data.len() as u32).to_be_bytes());
+                out.extend_from_slice(&tile.data);
+            }
+            Ok(out)
+        }
+        WireMessage::Audio(pkt) => {
+            let total = 1 + 8 + 4 + 2 + 8 + 4 + pkt.pcm_lz4.len();
+            if total > MAX_FRAME_BYTES {
+                return Err(ProtoError::FrameTooLarge(total));
+            }
+            let mut out = Vec::with_capacity(total);
+            out.push(WIRE_TAG_AUDIO_BIN);
+            out.extend_from_slice(&pkt.seq.to_be_bytes());
+            out.extend_from_slice(&pkt.sample_rate.to_be_bytes());
+            out.extend_from_slice(&pkt.channels.to_be_bytes());
+            out.extend_from_slice(&pkt.captured_ms.to_be_bytes());
+            out.extend_from_slice(&(pkt.pcm_lz4.len() as u32).to_be_bytes());
+            out.extend_from_slice(&pkt.pcm_lz4);
+            Ok(out)
+        }
+        _ => {
+            let json = serde_json::to_vec(msg)?;
+            if 1 + json.len() > MAX_FRAME_BYTES {
+                return Err(ProtoError::FrameTooLarge(1 + json.len()));
+            }
+            let mut out = Vec::with_capacity(1 + json.len());
+            out.push(WIRE_TAG_JSON);
+            out.extend_from_slice(&json);
+            Ok(out)
+        }
+    }
+}
+
+/// Decode a `WireMessage` produced by `encode_wire_binary` (with backwards-compatible JSON fallback).
+pub fn decode_wire_binary(payload: &[u8]) -> Result<WireMessage, ProtoError> {
+    if payload.is_empty() {
+        return Err(ProtoError::IncompleteHeader);
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(ProtoError::FrameTooLarge(payload.len()));
+    }
+    match payload[0] {
+        WIRE_TAG_JSON => Ok(serde_json::from_slice(&payload[1..])?),
+        b'{' => Ok(serde_json::from_slice(payload)?),
+        WIRE_TAG_VIDEO_BIN => {
+            if payload.len() < 35 {
+                return Err(ProtoError::IncompleteHeader);
+            }
+            let frame_id = u64::from_be_bytes(payload[1..9].try_into().unwrap());
+            let monitor_index = u32::from_be_bytes(payload[9..13].try_into().unwrap());
+            let width = u32::from_be_bytes(payload[13..17].try_into().unwrap());
+            let height = u32::from_be_bytes(payload[17..21].try_into().unwrap());
+            let codec = match payload[21] {
+                0 => FrameCodec::JpegFull,
+                1 => FrameCodec::JpegTiles,
+                2 => FrameCodec::Lz4BgraTiles,
+                _ => return Err(ProtoError::IncompleteHeader),
+            };
+            let is_keyframe = payload[22] != 0;
+            let captured_ms = u64::from_be_bytes(payload[23..31].try_into().unwrap());
+            let tile_count = u32::from_be_bytes(payload[31..35].try_into().unwrap()) as usize;
+            if tile_count > 4096 {
+                return Err(ProtoError::FrameTooLarge(tile_count));
+            }
+            let mut pos = 35usize;
+            let mut tiles = Vec::with_capacity(tile_count);
+            for _ in 0..tile_count {
+                if pos + 20 > payload.len() {
+                    return Err(ProtoError::IncompletePayload {
+                        expected: pos + 20,
+                        actual: payload.len(),
+                    });
+                }
+                let x = u32::from_be_bytes(payload[pos..pos + 4].try_into().unwrap());
+                let y = u32::from_be_bytes(payload[pos + 4..pos + 8].try_into().unwrap());
+                let tw = u32::from_be_bytes(payload[pos + 8..pos + 12].try_into().unwrap());
+                let th = u32::from_be_bytes(payload[pos + 12..pos + 16].try_into().unwrap());
+                let data_len = u32::from_be_bytes(payload[pos + 16..pos + 20].try_into().unwrap()) as usize;
+                pos += 20;
+                if pos + data_len > payload.len() {
+                    return Err(ProtoError::IncompletePayload {
+                        expected: pos + data_len,
+                        actual: payload.len(),
+                    });
+                }
+                let data = payload[pos..pos + data_len].to_vec();
+                pos += data_len;
+                tiles.push(DirtyTile {
+                    x,
+                    y,
+                    width: tw,
+                    height: th,
+                    data,
+                });
+            }
+            Ok(WireMessage::Video(VideoFramePacket {
+                frame_id,
+                monitor_index,
+                width,
+                height,
+                codec,
+                tiles,
+                is_keyframe,
+                captured_ms,
+            }))
+        }
+        WIRE_TAG_AUDIO_BIN => {
+            if payload.len() < 27 {
+                return Err(ProtoError::IncompleteHeader);
+            }
+            let seq = u64::from_be_bytes(payload[1..9].try_into().unwrap());
+            let sample_rate = u32::from_be_bytes(payload[9..13].try_into().unwrap());
+            let channels = u16::from_be_bytes(payload[13..15].try_into().unwrap());
+            let captured_ms = u64::from_be_bytes(payload[15..23].try_into().unwrap());
+            let data_len = u32::from_be_bytes(payload[23..27].try_into().unwrap()) as usize;
+            if 27 + data_len > payload.len() {
+                return Err(ProtoError::IncompletePayload {
+                    expected: 27 + data_len,
+                    actual: payload.len(),
+                });
+            }
+            Ok(WireMessage::Audio(AudioFramePacket {
+                seq,
+                sample_rate,
+                channels,
+                pcm_lz4: payload[27..27 + data_len].to_vec(),
+                captured_ms,
+            }))
+        }
+        _ => Err(ProtoError::IncompleteHeader),
+    }
 }
 
 /// Encode a payload with a big-endian `u32` length prefix, enforcing `MAX_FRAME_BYTES`.
@@ -470,15 +678,12 @@ pub fn decode_frame(buf: &[u8]) -> Result<(&[u8], usize), ProtoError> {
 }
 
 pub fn encode_message(msg: &WireMessage) -> Result<Vec<u8>, ProtoError> {
-    let json = serde_json::to_vec(msg)?;
-    encode_frame(&json)
+    let raw = encode_wire_binary(msg)?;
+    encode_frame(&raw)
 }
 
 pub fn decode_message(payload: &[u8]) -> Result<WireMessage, ProtoError> {
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(ProtoError::FrameTooLarge(payload.len()));
-    }
-    Ok(serde_json::from_slice(payload)?)
+    decode_wire_binary(payload)
 }
 
 #[cfg(test)]
@@ -504,6 +709,7 @@ mod tests {
         let def = PermissionSet::default_deny();
         assert!(!def.view_screen);
         assert!(!def.input_control);
+        assert!(!def.audio);
         assert!(!def.remote_browser);
         assert!(!def.elevated_uac);
 
@@ -512,8 +718,12 @@ mod tests {
         let effective = req.intersect(&granted);
         assert!(effective.view_screen);
         assert!(!effective.input_control);
+        assert!(!effective.audio);
         assert!(!effective.remote_browser);
         assert!(effective.browser_allowed_domains.is_empty());
+
+        let it = PermissionSet::full_it_access(vec!["*.corp.local".into()]);
+        assert!(it.view_screen && it.input_control && it.audio && it.remote_browser && it.elevated_uac);
     }
 
     #[test]
@@ -535,6 +745,54 @@ mod tests {
             decode_frame(&huge_header),
             Err(ProtoError::FrameTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn binary_video_and_audio_roundtrip() {
+        let v_msg = WireMessage::Video(VideoFramePacket {
+            frame_id: 42,
+            monitor_index: 1,
+            width: 1920,
+            height: 1080,
+            codec: FrameCodec::JpegTiles,
+            tiles: vec![DirtyTile {
+                x: 128,
+                y: 256,
+                width: 128,
+                height: 128,
+                data: vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9],
+            }],
+            is_keyframe: true,
+            captured_ms: 123_456,
+        });
+        let raw = encode_wire_binary(&v_msg).unwrap();
+        match decode_wire_binary(&raw).unwrap() {
+            WireMessage::Video(p) => {
+                assert_eq!(p.frame_id, 42);
+                assert_eq!(p.monitor_index, 1);
+                assert_eq!(p.tiles.len(), 1);
+                assert_eq!(p.tiles[0].data, vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+            }
+            _ => panic!("expected video"),
+        }
+
+        let a_msg = WireMessage::Audio(AudioFramePacket {
+            seq: 9,
+            sample_rate: 48_000,
+            channels: 2,
+            pcm_lz4: vec![1, 2, 3, 4, 5],
+            captured_ms: 999,
+        });
+        let raw_a = encode_wire_binary(&a_msg).unwrap();
+        match decode_wire_binary(&raw_a).unwrap() {
+            WireMessage::Audio(a) => {
+                assert_eq!(a.seq, 9);
+                assert_eq!(a.sample_rate, 48_000);
+                assert_eq!(a.channels, 2);
+                assert_eq!(a.pcm_lz4, vec![1, 2, 3, 4, 5]);
+            }
+            _ => panic!("expected audio"),
+        }
     }
 
     #[test]

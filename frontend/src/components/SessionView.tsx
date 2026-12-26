@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Camera,
+  Check,
   ClipboardPaste,
   Globe,
+  KeyRound,
   Maximize2,
   Monitor,
   MoreVertical,
@@ -11,30 +14,72 @@ import {
   RefreshCw,
   ShieldCheck,
   Sliders,
+  Square,
+  Video,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
-import { apiFetch, formatTransport, SessionSnapshot, wsUrl } from "../lib/api";
+import {
+  apiFetch,
+  formatRelativeTime,
+  formatTransport,
+  PermissionSet,
+  SessionSnapshot,
+  wsUrl,
+} from "../lib/api";
 import { Badge, Button, KeyValueRow, SectionHeader } from "./ui";
 
 interface SessionViewProps {
   session: SessionSnapshot;
   onDisconnect: (sessionId: string) => Promise<void>;
+  onRefresh: () => Promise<void>;
 }
 
-export function SessionView({ session, onDisconnect }: SessionViewProps) {
+export function SessionView({ session, onDisconnect, onRefresh }: SessionViewProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const secDialogRef = useRef<HTMLDialogElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
+
+  // Web Audio playback + MediaRecorder refs
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioGainRef = useRef<GainNode | null>(null);
+  const audioRecDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const nextAudioTimeRef = useRef<number>(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
 
   const [fitMode, setFitMode] = useState(true);
   const [browserOpen, setBrowserOpen] = useState(session.permissions.remote_browser);
   const [quality, setQuality] = useState<SessionSnapshot["codec_mode"]>(session.codec_mode);
+  const [audioMuted, setAudioMuted] = useState(!session.audio_enabled);
+  const [recording, setRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
   const [navUrl, setNavUrl] = useState("");
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [pausedByVisibility, setPausedByVisibility] = useState(false);
+  const [rekeyBusy, setRekeyBusy] = useState(false);
+
+  // Sync mute state with AudioContext GainNode
+  useEffect(() => {
+    if (audioGainRef.current) {
+      audioGainRef.current.gain.value = audioMuted ? 0 : 1;
+    }
+  }, [audioMuted]);
+
+  // Recording elapsed timer
+  useEffect(() => {
+    if (!recording) {
+      setRecSeconds(0);
+      return;
+    }
+    const id = window.setInterval(() => setRecSeconds((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [recording]);
 
   // Roving tabindex fallback when native `focusgroup` is absent (Modern Web Guidance)
   useEffect(() => {
@@ -111,44 +156,128 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
     return () => io.disconnect();
   }, []);
 
-  // Connect live WebSocket for JPEG/tile frames & low-latency input forwarding
+  // Helper: ensure AudioContext is initialized for destination PC audio playback
+  const ensureAudioContext = () => {
+    if (!audioCtxRef.current) {
+      const ctx = new AudioContext();
+      const gain = ctx.createGain();
+      gain.gain.value = audioMuted ? 0 : 1;
+      const recDest = ctx.createMediaStreamDestination();
+      gain.connect(ctx.destination);
+      gain.connect(recDest);
+      audioCtxRef.current = ctx;
+      audioGainRef.current = gain;
+      audioRecDestRef.current = recDest;
+      nextAudioTimeRef.current = ctx.currentTime;
+    }
+    if (audioCtxRef.current.state === "suspended") {
+      void audioCtxRef.current.resume();
+    }
+    return audioCtxRef.current;
+  };
+
+  // Connect live binary WebSocket for zero-Base64 video tiles (JPEG + Crisp RGBA) & destination audio
   useEffect(() => {
     if (session.direction !== "outgoing" || pausedByVisibility) return;
     const ws = new WebSocket(wsUrl(`/ws/session/${session.id}`));
+    ws.binaryType = "arraybuffer";
     wsRef.current = ws;
 
     ws.onmessage = async (ev) => {
-      if (typeof ev.data !== "string") return;
-      try {
-        const msg = JSON.parse(ev.data) as {
-          type: string;
-          width?: number;
-          height?: number;
-          codec?: string;
-          tiles?: { x: number; y: number; width: number; height: number; b64: string }[];
-        };
-        if (msg.type === "frame" && msg.tiles && canvasRef.current) {
-          const canvas = canvasRef.current;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) return;
-          if (msg.width && msg.height && (canvas.width !== msg.width || canvas.height !== msg.height)) {
-            canvas.width = msg.width;
-            canvas.height = msg.height;
-          }
-          if (msg.codec === "JpegFull" || msg.codec === "JpegTiles") {
-            for (const tile of msg.tiles) {
-              const raw = atob(tile.b64);
-              const bytes = new Uint8Array(raw.length);
-              for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-              const blob = new Blob([bytes], { type: "image/jpeg" });
-              const bmp = await createImageBitmap(blob);
-              ctx.drawImage(bmp, tile.x, tile.y, tile.width, tile.height);
-              bmp.close();
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const buf = ev.data;
+      if (buf.byteLength < 2) return;
+      const view = new DataView(buf);
+      const kind = view.getUint8(0);
+
+      // 0x01 = Binary Video Frame
+      if (kind === 0x01 && buf.byteLength >= 14 && canvasRef.current) {
+        const codec = view.getUint8(1); // 0=JpegFull, 1=JpegTiles, 2=RgbaTiles
+        const width = view.getUint32(2, false);
+        const height = view.getUint32(6, false);
+        const tileCount = view.getUint32(10, false);
+
+        const canvas = canvasRef.current;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+
+        const tiles: { x: number; y: number; w: number; h: number; bytes: Uint8Array }[] = [];
+        let pos = 14;
+        for (let i = 0; i < tileCount; i++) {
+          if (pos + 20 > buf.byteLength) break;
+          const x = view.getUint32(pos, false);
+          const y = view.getUint32(pos + 4, false);
+          const w = view.getUint32(pos + 8, false);
+          const h = view.getUint32(pos + 12, false);
+          const len = view.getUint32(pos + 16, false);
+          pos += 20;
+          if (pos + len > buf.byteLength) break;
+          tiles.push({ x, y, w, h, bytes: new Uint8Array(buf, pos, len) });
+          pos += len;
+        }
+
+        if (codec === 2) {
+          // Lossless Crisp LZ4 (decompressed to RGBA in local Rust server)
+          for (const t of tiles) {
+            if (t.bytes.byteLength === t.w * t.h * 4) {
+              const clamped = new Uint8ClampedArray(t.bytes.byteLength);
+              clamped.set(t.bytes);
+              ctx.putImageData(new ImageData(clamped, t.w, t.h), t.x, t.y);
             }
           }
+        } else {
+          // Parallel decode of all JPEG tiles
+          try {
+            const bitmaps = await Promise.all(
+              tiles.map(async (t) => {
+                const copy = new Uint8Array(t.bytes.byteLength);
+                copy.set(t.bytes);
+                const bmp = await createImageBitmap(new Blob([copy], { type: "image/jpeg" }));
+                return { t, bmp };
+              }),
+            );
+            for (const { t, bmp } of bitmaps) {
+              ctx.drawImage(bmp, t.x, t.y, t.w, t.h);
+              bmp.close();
+            }
+          } catch {
+            // Skip malformed frame
+          }
         }
-      } catch {
-        // Ignore malformed frame packets
+      } else if (kind === 0x02 && buf.byteLength > 7) {
+        // 0x02 = Binary Destination PC Audio (i16 little-endian PCM)
+        const sampleRate = view.getUint32(1, false);
+        const channels = Math.max(1, Math.min(2, view.getUint16(5, false)));
+        const pcmBytes = buf.byteLength - 7;
+        const frames = Math.floor(pcmBytes / (channels * 2));
+        if (frames <= 0 || sampleRate < 8000) return;
+
+        const ctx = ensureAudioContext();
+        const gain = audioGainRef.current;
+        if (!gain) return;
+
+        const audioBuf = ctx.createBuffer(channels, frames, sampleRate);
+        const pcmView = new DataView(buf, 7, pcmBytes);
+        for (let ch = 0; ch < channels; ch++) {
+          const out = audioBuf.getChannelData(ch);
+          for (let f = 0; f < frames; f++) {
+            const sample = pcmView.getInt16((f * channels + ch) * 2, true);
+            out[f] = sample / 32768.0;
+          }
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(gain);
+        const now = ctx.currentTime;
+        if (nextAudioTimeRef.current < now || nextAudioTimeRef.current > now + 0.25) {
+          nextAudioTimeRef.current = now + 0.03;
+        }
+        src.start(nextAudioTimeRef.current);
+        nextAudioTimeRef.current += audioBuf.duration;
       }
     };
 
@@ -157,6 +286,19 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
       wsRef.current = null;
     };
   }, [session.id, session.direction, pausedByVisibility]);
+
+  // Cleanup AudioContext & MediaRecorder on unmount
+  useEffect(() => {
+    return () => {
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close();
+        audioCtxRef.current = null;
+      }
+    };
+  }, []);
 
   const sendInput = (payload: Record<string, unknown>) => {
     if (!session.permissions.input_control) return;
@@ -180,12 +322,119 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
       method: "POST",
       body: JSON.stringify({
         mode,
-        max_fps: mode === "Fast" ? 60 : mode === "Balanced" ? 30 : 20,
-        jpeg_quality: mode === "Fast" ? 62 : 78,
+        max_fps: mode === "Fast" ? 60 : mode === "Balanced" ? 30 : 24,
+        jpeg_quality: mode === "Fast" ? 65 : 80,
         max_width: 1920,
       }),
     }).catch(() => undefined);
     setStatusMsg(`Codec set to ${mode}`);
+  };
+
+  const selectMonitor = async (monitorIndex: number) => {
+    await apiFetch(`/api/sessions/${session.id}/monitor`, {
+      method: "POST",
+      body: JSON.stringify({ monitor_index: monitorIndex }),
+    }).catch(() => undefined);
+    setStatusMsg(`Switched to Monitor ${monitorIndex + 1}`);
+    await onRefresh();
+  };
+
+  const toggleAudio = async () => {
+    const nextMuted = !audioMuted;
+    setAudioMuted(nextMuted);
+    if (!nextMuted) ensureAudioContext();
+    await apiFetch(`/api/sessions/${session.id}/audio`, {
+      method: "POST",
+      body: JSON.stringify({ enabled: !nextMuted }),
+    }).catch(() => undefined);
+    setStatusMsg(nextMuted ? "Remote audio muted" : "Remote audio enabled");
+  };
+
+  const takeScreenshot = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      a.href = url;
+      a.download = `orbidesk-${session.peer_id.replace(/\s+/g, "")}-${stamp}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setStatusMsg("Screenshot saved");
+    }, "image/png");
+  };
+
+  const toggleRecording = () => {
+    if (recording) {
+      recorderRef.current?.stop();
+      setRecording(false);
+      setStatusMsg("Video recording saved");
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas || typeof MediaRecorder === "undefined") {
+      setStatusMsg("Video recording unavailable in this WebView");
+      return;
+    }
+    const videoStream = canvas.captureStream(30);
+    const tracks = [...videoStream.getVideoTracks()];
+    if (audioRecDestRef.current) {
+      tracks.push(...audioRecDestRef.current.stream.getAudioTracks());
+    }
+    const combined = new MediaStream(tracks);
+    const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
+      ? "video/webm;codecs=vp9,opus"
+      : MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+        ? "video/webm;codecs=vp8"
+        : "video/webm";
+    recordedChunksRef.current = [];
+    const rec = new MediaRecorder(combined, { mimeType });
+    rec.ondataavailable = (ev) => {
+      if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+    };
+    rec.onstop = () => {
+      const blob = new Blob(recordedChunksRef.current, { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      a.href = url;
+      a.download = `orbidesk-${session.peer_id.replace(/\s+/g, "")}-${stamp}.webm`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    rec.start(500);
+    recorderRef.current = rec;
+    setRecording(true);
+    setStatusMsg("Recording remote video…");
+  };
+
+  const triggerRekey = async () => {
+    setRekeyBusy(true);
+    try {
+      await apiFetch(`/api/sessions/${session.id}/rekey`, { method: "POST" });
+      await onRefresh();
+      setStatusMsg("Session encryption keys rotated");
+    } finally {
+      setRekeyBusy(false);
+    }
+  };
+
+  const verifySas = async () => {
+    await apiFetch(`/api/sessions/${session.id}/verify-sas`, { method: "POST" });
+    await onRefresh();
+    setStatusMsg("SAS code marked as verified");
+  };
+
+  const updateIncomingPerm = async (key: keyof PermissionSet, value: boolean) => {
+    const next: PermissionSet = { ...session.permissions, [key]: value };
+    await apiFetch(`/api/sessions/${session.id}/permissions`, {
+      method: "POST",
+      body: JSON.stringify(next),
+    });
+    await onRefresh();
+    setStatusMsg("Session permissions updated live");
   };
 
   const syncClipboard = async () => {
@@ -218,11 +467,13 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
     }
   };
 
+  const recLabel = `${String(Math.floor(recSeconds / 60)).padStart(2, "0")}:${String(recSeconds % 60).padStart(2, "0")}`;
+
   return (
     <div className="flex flex-col flex-1 min-h-0">
-      {/* Compact single-row session bar (< 12% viewport height) */}
+      {/* Compact single-row session bar */}
       <div className="h-11 px-3 bg-[var(--bg-subtle)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Monitor className="w-4 h-4 text-[var(--accent)] shrink-0" />
           <span className="text-[13px] font-semibold truncate">{session.display_name}</span>
           <span className="text-[11px] font-mono-tech text-[var(--text-tertiary)] hidden sm:inline">
@@ -231,14 +482,28 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
           <Badge tone={session.transport_mode === "RelayE2ee" ? "warning" : "success"}>
             {formatTransport(session.transport_mode)}
           </Badge>
-          <Badge tone="info">
-            <ShieldCheck className="w-3 h-3" />
-            <span className="font-mono-tech">SAS {session.sas_code}</span>
-          </Badge>
+          <button
+            type="button"
+            onClick={() => secDialogRef.current?.showModal()}
+            title="Inspect connection security & key rotation"
+            className="cursor-pointer bg-transparent border-0 p-0 inline-flex items-center"
+          >
+            <Badge tone={session.sas_verified ? "success" : "info"}>
+              <ShieldCheck className="w-3 h-3" />
+              <span className="font-mono-tech">
+                SAS {session.sas_code} · E{session.key_epoch}
+              </span>
+            </Badge>
+          </button>
           {session.key_warning && (
             <Badge tone="error">
               <AlertTriangle className="w-3 h-3" />
               Key Changed
+            </Badge>
+          )}
+          {recording && (
+            <Badge tone="error">
+              <span className="font-mono-tech">REC {recLabel}</span>
             </Badge>
           )}
         </div>
@@ -276,9 +541,75 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
           ))}
         </div>
 
+        {/* Multi-Monitor Switcher */}
+        {session.direction === "outgoing" && session.monitors.length > 0 && (
+          <>
+            <span role="separator" aria-orientation="vertical" />
+            <div role="group" aria-label="Remote monitors" className="flex items-center gap-1">
+              {session.monitors.map((m) => {
+                const active = session.selected_monitor === m.index;
+                return (
+                  <Button
+                    key={m.index}
+                    size="xs"
+                    variant="secondary"
+                    aria-pressed={active}
+                    title={`${m.name} (${m.width}×${m.height})`}
+                    onClick={() => void selectMonitor(m.index)}
+                  >
+                    <Monitor className="w-3 h-3" />
+                    M{m.index + 1}
+                    {m.is_primary ? "★" : ""}
+                  </Button>
+                );
+              })}
+            </div>
+          </>
+        )}
+
         <span role="separator" aria-orientation="vertical" />
 
-        <div role="group" aria-label="Viewport" className="flex items-center gap-1">
+        <div role="group" aria-label="Media and capture" className="flex items-center gap-1">
+          {session.direction === "outgoing" && (
+            <>
+              <Button
+                size="xs"
+                variant={audioMuted ? "ghost" : "secondary"}
+                aria-pressed={!audioMuted}
+                disabled={!session.permissions.audio}
+                title={
+                  session.permissions.audio
+                    ? audioMuted
+                      ? "Enable remote audio"
+                      : "Mute remote audio"
+                    : "Audio permission not granted by host"
+                }
+                onClick={() => void toggleAudio()}
+              >
+                {audioMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-label="Capture screenshot"
+                title="Capture PNG screenshot"
+                onClick={takeScreenshot}
+              >
+                <Camera className="w-3.5 h-3.5" />
+              </Button>
+              <Button
+                size="xs"
+                variant={recording ? "danger" : "ghost"}
+                aria-pressed={recording}
+                aria-label={recording ? "Stop video recording" : "Record video"}
+                title={recording ? "Stop recording and save .webm" : "Record session video (.webm)"}
+                onClick={toggleRecording}
+              >
+                {recording ? <Square className="w-3 h-3" /> : <Video className="w-3.5 h-3.5" />}
+                {recording && <span className="font-mono-tech">{recLabel}</span>}
+              </Button>
+            </>
+          )}
           <Button
             size="xs"
             variant="secondary"
@@ -349,10 +680,18 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
             <button
               type="button"
               className="text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-[12px] text-[var(--text-primary)] hover-surface cursor-pointer flex items-center gap-2"
-              onClick={() => void apiFetch(`/api/sessions/${session.id}/monitor`, { method: "POST", body: JSON.stringify({ monitor_index: 0 }) })}
+              onClick={() => void triggerRekey()}
             >
-              <Monitor className="w-3.5 h-3.5" />
-              Primary Monitor
+              <KeyRound className="w-3.5 h-3.5" />
+              Rotate E2EE Keys Now
+            </button>
+            <button
+              type="button"
+              className="text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-[12px] text-[var(--text-primary)] hover-surface cursor-pointer flex items-center gap-2"
+              onClick={() => secDialogRef.current?.showModal()}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Connection Security Details
             </button>
           </div>
         </div>
@@ -370,8 +709,11 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
         >
           {session.direction === "incoming" ? (
             <div className="max-w-md w-full p-6 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] flex flex-col gap-3">
-              <div className="text-[14px] font-semibold text-[var(--text-primary)]">
-                Incoming session active
+              <div className="flex items-center justify-between">
+                <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  Incoming session active
+                </div>
+                <Badge tone="success">Epoch #{session.key_epoch}</Badge>
               </div>
               <p className="text-[12px] text-[var(--text-secondary)] m-0">
                 {session.display_name} ({session.peer_id}) is connected with E2EE. Press{" "}
@@ -380,18 +722,35 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
                 </kbd>{" "}
                 twice within 600 ms to kill immediately.
               </p>
-              <div className="pt-1">
-                <KeyValueRow label="View Screen" value={session.permissions.view_screen ? "Allowed" : "Off"} />
-                <KeyValueRow label="Input Control" value={session.permissions.input_control ? "Allowed" : "Off"} />
-                <KeyValueRow label="Clipboard" value={session.permissions.clipboard ? "Allowed" : "Off"} />
-                <KeyValueRow
-                  label="Remote Browser (Orbiter)"
-                  value={
-                    <Badge tone={session.permissions.remote_browser ? "warning" : "neutral"}>
-                      {session.permissions.remote_browser ? "Granted" : "Denied"}
-                    </Badge>
-                  }
-                />
+
+              {/* Live Permission Toggles */}
+              <div className="pt-1 flex flex-col gap-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
+                  Live Session Permissions
+                </div>
+                {(
+                  [
+                    { key: "view_screen", label: "View Screen" },
+                    { key: "input_control", label: "Mouse & Keyboard Control" },
+                    { key: "clipboard", label: "Clipboard Sync" },
+                    { key: "audio", label: "Destination Audio (Loopback)" },
+                    { key: "file_transfer", label: "File Transfer" },
+                    { key: "remote_browser", label: "Remote Browser (Orbiter)" },
+                    { key: "elevated_uac", label: "Elevated UAC" },
+                  ] as const
+                ).map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex items-center justify-between gap-2 text-[12px] py-1.5 px-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] cursor-pointer"
+                  >
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(session.permissions[item.key])}
+                      onChange={(e) => void updateIncomingPerm(item.key, e.target.checked)}
+                    />
+                  </label>
+                ))}
               </div>
             </div>
           ) : (
@@ -540,6 +899,60 @@ export function SessionView({ session, onDisconnect }: SessionViewProps) {
           </aside>
         )}
       </div>
+
+      {/* Connection Security & Gradual Key Rotation Inspector Dialog */}
+      <dialog ref={secDialogRef} aria-labelledby="sec-inspector-title">
+        <div className="p-5 flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 id="sec-inspector-title" className="text-[15px] font-semibold m-0 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-[var(--status-success)]" />
+              Connection Security Validation
+            </h2>
+            <Badge tone={session.key_warning ? "error" : "success"}>
+              {session.key_warning ? "TOFU Alert" : "E2EE Verified"}
+            </Badge>
+          </div>
+
+          <div className="flex flex-col">
+            <KeyValueRow label="Cipher Suite" value="Noise_XX_25519_ChaChaPoly_BLAKE2s" mono />
+            <KeyValueRow label="Transport" value={formatTransport(session.transport_mode)} />
+            <KeyValueRow label="Peer Fingerprint" value={session.peer_fingerprint} mono />
+            <KeyValueRow label="SAS Anti-MITM Code" value={session.sas_code} mono />
+            <KeyValueRow
+              label="Key Rotation Epoch"
+              value={`Epoch #${session.key_epoch} (auto every 5m / 64 MiB)`}
+              mono
+            />
+            <KeyValueRow
+              label="Last Key Rotation"
+              value={session.last_rekey_ms ? formatRelativeTime(session.last_rekey_ms) : "Initial handshake"}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-muted)]">
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={rekeyBusy}
+                onClick={() => void triggerRekey()}
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {rekeyBusy ? "Rotating…" : "Rotate Keys Now"}
+              </Button>
+              {!session.sas_verified && (
+                <Button size="sm" variant="primary" onClick={() => void verifySas()}>
+                  <Check className="w-3.5 h-3.5" />
+                  Verify SAS
+                </Button>
+              )}
+            </div>
+            <Button size="sm" variant="ghost" autoFocus onClick={() => secDialogRef.current?.close()}>
+              Close
+            </Button>
+          </div>
+        </div>
+      </dialog>
     </div>
   );
 }

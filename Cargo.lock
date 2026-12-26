@@ -2321,16 +2321,18 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbidesk-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
  "base64",
  "clap",
  "futures-util",
+ "lz4_flex",
  "orbidesk-browser",
  "orbidesk-core",
  "orbidesk-crypto",
+ "orbidesk-media",
  "orbidesk-platform",
  "orbidesk-proto",
  "serde",
@@ -2345,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-browser"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2359,12 +2361,13 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
  "chrono",
  "dirs",
+ "lz4_flex",
  "orbidesk-browser",
  "orbidesk-crypto",
  "orbidesk-media",
@@ -2381,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64",
@@ -2399,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-media"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "fast_image_resize",
@@ -2410,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2425,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2436,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "serde",
@@ -2447,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "orbidesk-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",

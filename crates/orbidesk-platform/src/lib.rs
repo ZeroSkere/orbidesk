@@ -3,6 +3,7 @@
 //! This is the ONLY crate in the workspace permitted to call `unsafe` OS FFI APIs.
 //! Every `unsafe` block must document its safety invariants with a `// SAFETY:` comment.
 
+pub mod audio;
 pub mod autostart;
 pub mod keystore;
 pub mod tray;
@@ -107,7 +108,25 @@ pub fn detect_primary_mac() -> Option<String> {
         }
         None
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/sbin/ifconfig")
+            .arg("en0")
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("ether ") {
+                let mac = rest.split_whitespace().next()?.to_ascii_uppercase();
+                if mac.len() == 17 && mac != "00:00:00:00:00:00" {
+                    return Some(mac);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
             return None;

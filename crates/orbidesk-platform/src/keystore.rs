@@ -1,9 +1,10 @@
 use anyhow::Result;
 use zeroize::Zeroizing;
 
+#[cfg(any(windows, target_os = "macos"))]
 const CRED_PREFIX: &str = "Orbidesk:";
 
-/// OS-backed secret storage (Windows Credential Manager on Windows).
+/// OS-backed secret storage (Windows Credential Manager on Windows, Keychain on macOS).
 pub struct KeyStore;
 
 impl KeyStore {
@@ -87,17 +88,73 @@ impl KeyStore {
         Ok(())
     }
 
-    #[cfg(not(windows))]
-    pub fn save_secret(_name: &str, _secret: &[u8]) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    pub fn save_secret(name: &str, secret: &[u8]) -> Result<()> {
+        let account = format!("{CRED_PREFIX}{name}");
+        let hex_val: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        let status = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                "Orbidesk",
+                "-a",
+                &account,
+                "-w",
+                &hex_val,
+            ])
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("macOS Keychain save failed"))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn load_secret(name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let account = format!("{CRED_PREFIX}{name}");
+        let out = std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", "Orbidesk", "-a", &account, "-w"])
+            .output()?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let hex_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if hex_str.len() % 2 != 0 || hex_str.is_empty() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(hex_str.len() / 2);
+        for i in (0..hex_str.len()).step_by(2) {
+            if let Ok(b) = u8::from_str_radix(&hex_str[i..i + 2], 16) {
+                bytes.push(b);
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Zeroizing::new(bytes)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn delete_secret(name: &str) -> Result<()> {
+        let account = format!("{CRED_PREFIX}{name}");
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", "Orbidesk", "-a", &account])
+            .status();
         Ok(())
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    pub fn save_secret(_name: &str, _secret: &[u8]) -> Result<()> {
+        Err(anyhow::anyhow!("native OS KeyStore not available; using local file fallback"))
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     pub fn load_secret(_name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         Ok(None)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     pub fn delete_secret(_name: &str) -> Result<()> {
         Ok(())
     }
