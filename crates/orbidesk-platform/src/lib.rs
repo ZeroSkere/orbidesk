@@ -5,6 +5,7 @@
 
 pub mod audio;
 pub mod autostart;
+pub mod h264_mf;
 pub mod keystore;
 pub mod tray;
 

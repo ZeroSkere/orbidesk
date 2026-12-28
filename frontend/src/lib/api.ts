@@ -6,6 +6,7 @@ export interface PermissionSet {
   audio: boolean;
   remote_browser: boolean;
   elevated_uac: boolean;
+  lock_local_input?: boolean;
   browser_allowed_domains: string[];
 }
 
@@ -61,7 +62,7 @@ export interface SessionSnapshot {
   permissions: PermissionSet;
   monitors: MonitorInfo[];
   selected_monitor: number;
-  codec_mode: "CrispText" | "Balanced" | "Fast";
+  codec_mode: "Hd60" | "CrispText" | "Balanced" | "Fast";
   fps: number;
   rtt_ms: number;
   kbps: number;
@@ -91,6 +92,8 @@ export interface SavedPeer {
   trusted_fingerprint?: string | null;
   last_connected_ms?: number | null;
   default_browser: boolean;
+  tags?: string[];
+  group?: string | null;
 }
 
 export interface DiscoveredPeer {

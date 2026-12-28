@@ -317,6 +317,7 @@ function MainApp() {
               });
               await refreshStatus();
             }}
+            onRefresh={refreshStatus}
           />
         ) : tab === "session" ? (
           activeSession ? (

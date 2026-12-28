@@ -17,14 +17,15 @@ use orbidesk_net::ws_relay::{
 };
 use orbidesk_net::{handshake_initiator, handshake_responder, EncryptedReader, EncryptedWriter};
 use orbidesk_platform::audio::{AudioCapturer, NativeAudioCapturer};
+use orbidesk_platform::h264_mf::NativeH264Encoder;
 use orbidesk_platform::{
     active_window_info, get_clipboard_text, set_clipboard_text, spawn_kill_switch, InputInjector,
     NativeCapturer, NativeInput, ScreenCapturer,
 };
 use orbidesk_proto::{
     AudioFramePacket, AuthProof, BrowserAction, BrowserTabState, BrowserWireRequest,
-    BrowserWireResponse, CodecMode, ControlMessage, FrameCodec, InputEvent, MonitorInfo, PeerId,
-    PermissionSet, TransportMode, VideoFramePacket, WireMessage, PROTOCOL_VERSION,
+    BrowserWireResponse, CodecMode, ControlMessage, DirtyTile, FrameCodec, InputEvent, MonitorInfo,
+    PeerId, PermissionSet, TransportMode, VideoFramePacket, WireMessage, PROTOCOL_VERSION,
 };
 use safety::{check_input_policy, now_ms, record_audit};
 use serde::{Deserialize, Serialize};
@@ -800,6 +801,8 @@ impl OrbideskCore {
         let cap_task = tokio::spawn(async move {
             let capturer = Arc::new(std::sync::Mutex::new(NativeCapturer::new()));
             let encoder = Arc::new(std::sync::Mutex::new(FrameEncoder::new(EncoderConfig::default())));
+            let h264_enc = Arc::new(std::sync::Mutex::new(NativeH264Encoder::new()));
+            let h264_seq = Arc::new(AtomicU64::new(0));
             let mut adaptive = AdaptiveController::default();
             loop {
                 let tick_ms = (1000u64 / (adaptive.target_fps.max(10) as u64)).max(16);
@@ -818,14 +821,58 @@ impl OrbideskCore {
                         let force_kf = cap_fk.swap(false, Ordering::SeqCst);
                         let cap_arc = capturer.clone();
                         let enc_arc = encoder.clone();
+                        let h264_arc = h264_enc.clone();
+                        let h264_seq_arc = h264_seq.clone();
+                        let rtt_now = cap_rtt.load(Ordering::Relaxed);
+                        let bitrate_bps: u32 = if rtt_now > 140 {
+                            2_500_000
+                        } else if rtt_now > 60 {
+                            4_500_000
+                        } else {
+                            7_500_000
+                        };
                         let start = Instant::now();
                         let res = tokio::task::spawn_blocking(move || {
                             let mut cap = cap_arc.lock().ok()?;
+                            let frame = cap.capture_monitor(mon_idx).ok()?;
+
+                            if q.mode == CodecMode::Hd60 {
+                                if let Ok(mut h264) = h264_arc.lock() {
+                                    if h264.is_available() {
+                                        if let Ok(Some(encoded)) = h264.encode_bgra(
+                                            frame.width,
+                                            frame.height,
+                                            &frame.bgra,
+                                            max_fps as u32,
+                                            bitrate_bps,
+                                            force_kf,
+                                        ) {
+                                            let fid = h264_seq_arc.fetch_add(1, Ordering::Relaxed) + 1;
+                                            return Some(VideoFramePacket {
+                                                frame_id: fid,
+                                                monitor_index: mon_idx,
+                                                width: encoded.width,
+                                                height: encoded.height,
+                                                codec: FrameCodec::H264AnnexB,
+                                                tiles: vec![DirtyTile {
+                                                    x: 0,
+                                                    y: 0,
+                                                    width: encoded.width,
+                                                    height: encoded.height,
+                                                    data: encoded.annex_b,
+                                                }],
+                                                is_keyframe: encoded.is_keyframe,
+                                                captured_ms: now_ms() as u64,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+
                             let mut enc = enc_arc.lock().ok()?;
                             if enc.config().mode != q.mode || enc.config().max_width != q.max_width {
                                 enc.set_config(q);
                             }
-                            let frame = cap.capture_monitor(mon_idx).ok()?;
                             enc.encode_bgra(
                                 mon_idx,
                                 frame.width,
@@ -1305,6 +1352,8 @@ impl OrbideskCore {
                     trusted_fingerprint: Some(peer_fp),
                     last_connected_ms: Some(now_ms()),
                     default_browser: false,
+                    tags: Vec::new(),
+                    group: None,
                 });
             }
             let _ = save_config(&cfg);

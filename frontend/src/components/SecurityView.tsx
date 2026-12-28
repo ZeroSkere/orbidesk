@@ -10,6 +10,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sliders,
 } from "lucide-react";
 import { apiFetch, AppStatus, PermissionSet, SecurityHealthReport } from "../lib/api";
 import { Badge, Button, KeyValueRow, SectionHeader } from "./ui";
@@ -19,6 +20,8 @@ interface SecurityViewProps {
   onRefresh: () => Promise<void>;
 }
 
+type SecurityTab = "diagnostics" | "unattended" | "relay" | "policies";
+
 const DEFAULT_DENY_PERMS: PermissionSet = {
   view_screen: false,
   input_control: false,
@@ -27,10 +30,12 @@ const DEFAULT_DENY_PERMS: PermissionSet = {
   audio: false,
   remote_browser: false,
   elevated_uac: false,
+  lock_local_input: false,
   browser_allowed_domains: [],
 };
 
 export function SecurityView({ status, onRefresh }: SecurityViewProps) {
+  const [activeTab, setActiveTab] = useState<SecurityTab>("diagnostics");
   const [relay, setRelay] = useState(status.relay_addr ?? "");
   const [relayToken, setRelayToken] = useState("");
   const [startOnBoot, setStartOnBoot] = useState(status.start_on_boot);
@@ -80,6 +85,7 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
         audio: false,
         remote_browser: false,
         elevated_uac: false,
+        lock_local_input: false,
         browser_allowed_domains: [],
       });
     } else if (preset === "standard") {
@@ -91,6 +97,7 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
         audio: true,
         remote_browser: false,
         elevated_uac: false,
+        lock_local_input: false,
         browser_allowed_domains: [],
       });
     } else {
@@ -102,6 +109,7 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
         audio: true,
         remote_browser: true,
         elevated_uac: true,
+        lock_local_input: true,
         browser_allowed_domains: domains
           .split(",")
           .map((d) => d.trim())
@@ -134,7 +142,7 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
     setRelayToken("");
     await onRefresh();
     await loadHealth();
-    setMsg("Security, relay & startup settings saved.");
+    setMsg("Settings saved.");
   };
 
   const saveUnattended = async (e: React.FormEvent) => {
@@ -182,12 +190,19 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
   const dockerCmd = `docker compose up -d --build`;
   const nativeCmd = `orbidesk-relay --bind 0.0.0.0:21116`;
 
+  const tabs: { id: SecurityTab; label: string; icon: React.ReactNode }[] = [
+    { id: "diagnostics", label: "Diagnostics", icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+    { id: "unattended", label: "IT Unattended", icon: <KeyRound className="w-3.5 h-3.5" /> },
+    { id: "relay", label: "Cloud Relay", icon: <Cloud className="w-3.5 h-3.5" /> },
+    { id: "policies", label: "Policies & Startup", icon: <Sliders className="w-3.5 h-3.5" /> },
+  ];
+
   return (
     <div className="flex-1 overflow-y-auto p-6">
-      <div className="max-w-3xl mx-auto flex flex-col gap-6">
-        <div className="flex items-center justify-between">
+      <div className="max-w-3xl mx-auto flex flex-col gap-5">
+        <div className="flex items-center justify-between gap-2">
           <div>
-            <h1 className="text-[15px] font-semibold m-0">Security, Permissions & Relay</h1>
+            <h1 className="text-[15px] font-semibold m-0">Security, IT Access & Relay</h1>
             <p className="text-[12px] text-[var(--text-secondary)] m-0 mt-0.5">
               Zero-trust E2EE defaults, periodic key rotation, IT unattended access, and cloud relay setup.
             </p>
@@ -198,316 +213,363 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
           </Badge>
         </div>
 
-        {/* App & Connection Security Validation Panel */}
-        <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-[13px] font-medium">
-              {health?.overall === "critical" ? (
-                <ShieldAlert className="w-4 h-4 text-[var(--status-error)]" />
-              ) : (
-                <ShieldCheck className="w-4 h-4 text-[var(--status-success)]" />
-              )}
-              App & Connection Security Validation
-            </div>
-            <div className="flex items-center gap-2">
+        {/* Clean 4-tab navigation bar */}
+        <div
+          role="tablist"
+          aria-label="Security sections"
+          className="flex flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] pb-2"
+        >
+          {tabs.map((t) => {
+            const selected = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => {
+                  setActiveTab(t.id);
+                  setMsg(null);
+                }}
+                style={{
+                  background: selected ? "var(--bg-elevated)" : "transparent",
+                  color: selected ? "var(--text-primary)" : "var(--text-secondary)",
+                  borderColor: selected ? "var(--border-strong)" : "transparent",
+                }}
+                className="hover-surface ui-transition h-8 px-3 rounded-[var(--radius-sm)] border inline-flex items-center gap-1.5 text-[12px] font-medium cursor-pointer"
+              >
+                {t.icon}
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {activeTab === "diagnostics" && (
+          <div className="flex flex-col gap-5">
+            <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13px] font-medium">
+                  {health?.overall === "critical" ? (
+                    <ShieldAlert className="w-4 h-4 text-[var(--status-error)]" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 text-[var(--status-success)]" />
+                  )}
+                  App & Connection Security Validation
+                </div>
+                <div className="flex items-center gap-2">
+                  {health && (
+                    <Badge
+                      tone={
+                        health.overall === "healthy"
+                          ? "success"
+                          : health.overall === "warning"
+                            ? "warning"
+                            : "error"
+                      }
+                    >
+                      {health.score}/{health.max_score} Checks Passed
+                    </Badge>
+                  )}
+                  <Button size="xs" variant="secondary" onClick={() => void loadHealth()}>
+                    <RefreshCw className="w-3 h-3" />
+                    Validate
+                  </Button>
+                </div>
+              </div>
+
               {health && (
-                <Badge
-                  tone={
-                    health.overall === "healthy"
-                      ? "success"
-                      : health.overall === "warning"
-                        ? "warning"
-                        : "error"
-                  }
-                >
-                  {health.score}/{health.max_score} Checks Passed
-                </Badge>
+                <div className="flex flex-col divide-y divide-[var(--border-muted)]">
+                  {health.checks.map((chk) => (
+                    <div key={chk.id} className="py-2 flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                          {chk.label}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                          {chk.detail}
+                        </div>
+                      </div>
+                      <Badge
+                        tone={
+                          chk.status === "pass"
+                            ? "success"
+                            : chk.status === "warn"
+                              ? "warning"
+                              : "error"
+                        }
+                      >
+                        {chk.status.toUpperCase()}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
               )}
-              <Button size="xs" variant="secondary" onClick={() => void loadHealth()}>
-                <RefreshCw className="w-3 h-3" />
-                Validate
+            </section>
+
+            <section className="flex flex-col gap-1">
+              <SectionHeader title="Cryptographic Identity & Key Rotation" />
+              <KeyValueRow label="Peer ID" value={status.peer_id} mono />
+              <KeyValueRow label="Ed25519 Fingerprint" value={status.pubkey_fingerprint} mono />
+              <KeyValueRow label="Transport / E2EE" value="Noise_XX_25519_ChaChaPoly_BLAKE2s (Binary Framing)" mono />
+              <KeyValueRow label="Automatic Key Rotation" value="Every 5 min or 64 MiB (Noise Spec §11.3)" />
+              <KeyValueRow label="Local Kill-Switch" value="Esc × 2 within 600 ms" />
+            </section>
+          </div>
+        )}
+
+        {activeTab === "unattended" && (
+          <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[13px] font-medium">
+                <KeyRound className="w-4 h-4 text-[var(--accent)]" />
+                Unattended Access & IT / Server Mode (Argon2id)
+              </div>
+              <Badge tone={status.unattended_enabled ? "warning" : "neutral"}>
+                {status.unattended_enabled ? "Enabled (No Approval Wait)" : "Disabled"}
+              </Badge>
+            </div>
+            <p className="text-[12px] text-[var(--text-secondary)] m-0">
+              Allow authorized IT technicians or servers to connect immediately using an Argon2id password without waiting for manual approval. Choose exactly which permissions are granted automatically:
+            </p>
+
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Unattended permission presets">
+              <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("view")}>
+                View Only
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("standard")}>
+                Standard Control
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("it_full")}>
+                IT / Server Full Access (All Permissions)
               </Button>
             </div>
-          </div>
 
-          {health && (
-            <div className="flex flex-col divide-y divide-[var(--border-muted)]">
-              {health.checks.map((chk) => (
-                <div key={chk.id} className="py-2 flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                      {chk.label}
-                    </div>
-                    <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-                      {chk.detail}
-                    </div>
-                  </div>
-                  <Badge
-                    tone={
-                      chk.status === "pass"
-                        ? "success"
-                        : chk.status === "warn"
-                          ? "warning"
-                          : "error"
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+              {(
+                [
+                  { key: "view_screen", label: "View Screen" },
+                  { key: "input_control", label: "Mouse & Keyboard Control" },
+                  { key: "clipboard", label: "Clipboard Sync" },
+                  { key: "audio", label: "Destination Audio (Loopback)" },
+                  { key: "file_transfer", label: "File Transfer" },
+                  { key: "remote_browser", label: "Remote Browser (Orbiter)" },
+                  { key: "elevated_uac", label: "Elevated UAC Prompts" },
+                  { key: "lock_local_input", label: "Lock Local User Input (IT)" },
+                ] as const
+              ).map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-center justify-between gap-2 text-[12px] py-1.5 px-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] cursor-pointer"
+                >
+                  <span>{item.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(unattendedPerms[item.key])}
+                    onChange={(e) =>
+                      setUnattendedPerms((p) => ({ ...p, [item.key]: e.target.checked }))
                     }
-                  >
-                    {chk.status.toUpperCase()}
-                  </Badge>
-                </div>
+                  />
+                </label>
               ))}
             </div>
-          )}
-        </section>
 
-        <section className="flex flex-col gap-1">
-          <SectionHeader title="Cryptographic Identity & Key Rotation" />
-          <KeyValueRow label="Peer ID" value={status.peer_id} mono />
-          <KeyValueRow label="Ed25519 Fingerprint" value={status.pubkey_fingerprint} mono />
-          <KeyValueRow label="Transport / E2EE" value="Noise_XX_25519_ChaChaPoly_BLAKE2s (Binary Framing)" mono />
-          <KeyValueRow label="Automatic Key Rotation" value="Every 5 min or 64 MiB (Noise Spec §11.3)" />
-          <KeyValueRow label="Local Kill-Switch" value="Esc × 2 within 600 ms" />
-        </section>
-
-        {/* Unattended Access / IT Server Mode */}
-        <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-[13px] font-medium">
-              <KeyRound className="w-4 h-4 text-[var(--accent)]" />
-              Unattended Access & IT / Server Mode (Argon2id)
-            </div>
-            <Badge tone={status.unattended_enabled ? "warning" : "neutral"}>
-              {status.unattended_enabled ? "Enabled (No Approval Wait)" : "Disabled"}
-            </Badge>
-          </div>
-          <p className="text-[12px] text-[var(--text-secondary)] m-0">
-            Allow authorized IT technicians or servers to connect immediately using an Argon2id password without waiting for manual approval. Choose exactly which permissions are granted automatically:
-          </p>
-
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Unattended permission presets">
-            <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("view")}>
-              View Only
-            </Button>
-            <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("standard")}>
-              Standard Control
-            </Button>
-            <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("it_full")}>
-              IT / Server Full Access (All Permissions)
-            </Button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-            {(
-              [
-                { key: "view_screen", label: "View Screen" },
-                { key: "input_control", label: "Mouse & Keyboard Control" },
-                { key: "clipboard", label: "Clipboard Sync" },
-                { key: "audio", label: "Destination Audio (Loopback)" },
-                { key: "file_transfer", label: "File Transfer" },
-                { key: "remote_browser", label: "Remote Browser (Orbiter)" },
-                { key: "elevated_uac", label: "Elevated UAC Prompts" },
-              ] as const
-            ).map((item) => (
-              <label
-                key={item.key}
-                className="flex items-center justify-between gap-2 text-[12px] py-1.5 px-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] cursor-pointer"
-              >
-                <span>{item.label}</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(unattendedPerms[item.key])}
-                  onChange={(e) =>
-                    setUnattendedPerms((p) => ({ ...p, [item.key]: e.target.checked }))
-                  }
-                />
-              </label>
-            ))}
-          </div>
-
-          <form onSubmit={saveUnattended} className="flex flex-wrap gap-2 pt-1">
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={
-                status.unattended_enabled
-                  ? "New password (leave blank to keep current password)"
-                  : "Set unattended password (min 8 chars)"
-              }
-              className="flex-1 min-w-[220px] h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-primary)]"
-            />
-            <Button type="submit" variant="primary" size="sm">
-              {status.unattended_enabled ? "Update IT Access" : "Enable Unattended"}
-            </Button>
-            {status.unattended_enabled && (
-              <Button variant="danger" size="sm" onClick={() => void disableUnattended()}>
-                Disable
+            <form onSubmit={saveUnattended} className="flex flex-wrap gap-2 pt-1">
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={
+                  status.unattended_enabled
+                    ? "New password (leave blank to keep current password)"
+                    : "Set unattended password (min 8 chars)"
+                }
+                className="flex-1 min-w-[220px] h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-primary)]"
+              />
+              <Button type="submit" variant="primary" size="sm">
+                {status.unattended_enabled ? "Update IT Access" : "Enable Unattended"}
               </Button>
+              {status.unattended_enabled && (
+                <Button variant="danger" size="sm" onClick={() => void disableUnattended()}>
+                  Disable
+                </Button>
+              )}
+            </form>
+            {msg && <span className="text-[12px] text-[var(--status-success)]">{msg}</span>}
+          </section>
+        )}
+
+        {activeTab === "relay" && (
+          <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[13px] font-medium">
+                <Cloud className="w-4 h-4 text-[var(--accent)]" />
+                Zero-Knowledge Cloud Relay Server
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Badge tone={relayStatusTone}>Relay: {status.relay_status}</Badge>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  aria-expanded={guideOpen}
+                  onClick={() => setGuideOpen((v) => !v)}
+                >
+                  <BookOpen className="w-3 h-3" />
+                  {guideOpen ? "Hide Setup Guide" : "Relay Setup Guide"}
+                </Button>
+              </div>
+            </div>
+
+            {guideOpen && (
+              <div className="bg-[var(--bg-canvas)] border border-[var(--border-subtle)] rounded-[var(--radius-md)] p-3.5 flex flex-col gap-3 text-[12px]">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  Zero-Knowledge Relay Server Configuration Guide
+                </div>
+                <p className="text-[var(--text-secondary)] m-0 leading-relaxed">
+                  Orbidesk ships preconfigured with the default Cloudflare Workers cloud relay (
+                  <span className="font-mono-tech text-[var(--text-primary)]">{status.default_relay_url}</span>
+                  ). All traffic is end-to-end encrypted with Noise_XX before leaving your device — the relay only forwards opaque ciphertext.
+                </p>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <span>Option 1: Private Cloudflare Workers (wss:// — Recommended)</span>
+                    <Button size="xs" variant="ghost" onClick={() => void copyCommand("cf", cfCmd)}>
+                      {copiedCmd === "cf" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedCmd === "cf" ? "Copied" : "Copy"}
+                    </Button>
+                  </div>
+                  <pre className="m-0 p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] font-mono-tech text-[11px] text-[var(--text-primary)] overflow-x-auto">
+                    {cfCmd}
+                  </pre>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <span>Option 2: Self-Hosted Docker Compose (TCP :21116)</span>
+                    <Button size="xs" variant="ghost" onClick={() => void copyCommand("docker", dockerCmd)}>
+                      {copiedCmd === "docker" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedCmd === "docker" ? "Copied" : "Copy"}
+                    </Button>
+                  </div>
+                  <pre className="m-0 p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] font-mono-tech text-[11px] text-[var(--text-primary)] overflow-x-auto">
+                    {dockerCmd}
+                  </pre>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <span>Option 3: Native Rust Binary (VPS / LAN)</span>
+                    <Button size="xs" variant="ghost" onClick={() => void copyCommand("native", nativeCmd)}>
+                      {copiedCmd === "native" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedCmd === "native" ? "Copied" : "Copy"}
+                    </Button>
+                  </div>
+                  <pre className="m-0 p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] font-mono-tech text-[11px] text-[var(--text-primary)] overflow-x-auto">
+                    {nativeCmd}
+                  </pre>
+                </div>
+              </div>
             )}
-          </form>
-        </section>
 
-        {/* Cloud Relay Server & In-App Setup Guide */}
-        <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-[13px] font-medium">
-              <Cloud className="w-4 h-4 text-[var(--accent)]" />
-              Cloud Relay Server & Remote Browser Policy
-            </div>
-            <div className="flex items-center gap-1.5">
-              <Badge tone={relayStatusTone}>Relay: {status.relay_status}</Badge>
-              <Button
-                size="xs"
-                variant="secondary"
-                aria-expanded={guideOpen}
-                onClick={() => setGuideOpen((v) => !v)}
-              >
-                <BookOpen className="w-3 h-3" />
-                {guideOpen ? "Hide Setup Guide" : "Relay Setup Guide"}
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              <span className="flex items-center justify-between">
+                <span>Zero-Knowledge Relay Server (wss:// URL or host:port)</span>
+                <button
+                  type="button"
+                  onClick={() => setRelay(status.default_relay_url)}
+                  className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer bg-transparent border-0 p-0 inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Restore Default Cloud Relay
+                </button>
+              </span>
+              <input
+                type="text"
+                value={relay}
+                onChange={(e) => setRelay(e.target.value)}
+                placeholder={status.default_relay_url}
+                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              Relay Access Token (optional, matches Worker secret RELAY_TOKEN)
+              <input
+                type="password"
+                value={relayToken}
+                onChange={(e) => setRelayToken(e.target.value)}
+                placeholder={status.has_relay_token ? "Configured (leave blank to keep)" : "Optional shared secret"}
+                autoComplete="off"
+                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+              />
+            </label>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[12px] text-[var(--status-success)]">{msg ?? ""}</span>
+              <Button variant="primary" size="sm" onClick={() => void saveSettings()}>
+                Save Relay Settings
               </Button>
             </div>
-          </div>
+          </section>
+        )}
 
-          {guideOpen && (
-            <div className="bg-[var(--bg-canvas)] border border-[var(--border-subtle)] rounded-[var(--radius-md)] p-3.5 flex flex-col gap-3 text-[12px]">
-              <div className="font-semibold text-[var(--text-primary)]">
-                Zero-Knowledge Relay Server Configuration Guide
-              </div>
-              <p className="text-[var(--text-secondary)] m-0 leading-relaxed">
-                Orbidesk ships preconfigured with the default Cloudflare Workers cloud relay (
-                <span className="font-mono-tech text-[var(--text-primary)]">{status.default_relay_url}</span>
-                ). All traffic is end-to-end encrypted with Noise_XX before leaving your device — the relay only forwards opaque ciphertext. To host your own private relay:
-              </p>
-
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
-                  <span>Option 1: Private Cloudflare Workers (wss:// — Recommended)</span>
-                  <Button size="xs" variant="ghost" onClick={() => void copyCommand("cf", cfCmd)}>
-                    {copiedCmd === "cf" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    {copiedCmd === "cf" ? "Copied" : "Copy"}
-                  </Button>
-                </div>
-                <pre className="m-0 p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] font-mono-tech text-[11px] text-[var(--text-primary)] overflow-x-auto">
-                  {cfCmd}
-                </pre>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
-                  <span>Option 2: Self-Hosted Docker Compose (TCP :21116)</span>
-                  <Button size="xs" variant="ghost" onClick={() => void copyCommand("docker", dockerCmd)}>
-                    {copiedCmd === "docker" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    {copiedCmd === "docker" ? "Copied" : "Copy"}
-                  </Button>
-                </div>
-                <pre className="m-0 p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] font-mono-tech text-[11px] text-[var(--text-primary)] overflow-x-auto">
-                  {dockerCmd}
-                </pre>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
-                  <span>Option 3: Native Rust Binary (VPS / LAN)</span>
-                  <Button size="xs" variant="ghost" onClick={() => void copyCommand("native", nativeCmd)}>
-                    {copiedCmd === "native" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    {copiedCmd === "native" ? "Copied" : "Copy"}
-                  </Button>
-                </div>
-                <pre className="m-0 p-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] font-mono-tech text-[11px] text-[var(--text-primary)] overflow-x-auto">
-                  {nativeCmd}
-                </pre>
-              </div>
-              <div className="text-[11px] text-[var(--text-tertiary)]">
-                Full documentation on GitHub: <span className="font-mono-tech">docs/RELAY_GUIDE.md</span> &amp; <span className="font-mono-tech">docs/RELAY_GUIDE.es.md</span>
-              </div>
+        {activeTab === "policies" && (
+          <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
+            <div className="flex items-center gap-2 text-[13px] font-medium">
+              <Lock className="w-4 h-4 text-[var(--accent)]" />
+              Startup & Orbiter Remote Browser Guardrails
             </div>
-          )}
-
-          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-            <span className="flex items-center justify-between">
-              <span>Zero-Knowledge Relay Server (wss:// URL or host:port)</span>
-              <button
-                type="button"
-                onClick={() => setRelay(status.default_relay_url)}
-                className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer bg-transparent border-0 p-0 inline-flex items-center gap-1"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Restore Default Cloud Relay
-              </button>
-            </span>
-            <input
-              type="text"
-              value={relay}
-              onChange={(e) => setRelay(e.target.value)}
-              placeholder={status.default_relay_url}
-              className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
-            />
-          </label>
-          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-            Relay Access Token (optional, matches Worker secret RELAY_TOKEN)
-            <input
-              type="password"
-              value={relayToken}
-              onChange={(e) => setRelayToken(e.target.value)}
-              placeholder={status.has_relay_token ? "Configured (leave blank to keep)" : "Optional shared secret"}
-              autoComplete="off"
-              className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
-            />
-          </label>
-          <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={startOnBoot}
-              onChange={(e) => setStartOnBoot(e.target.checked)}
-            />
-            Start Orbidesk automatically when OS starts (minimized to tray)
-          </label>
-          <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={minimizeToTray}
-              onChange={(e) => setMinimizeToTray(e.target.checked)}
-            />
-            Minimize to system tray when closing window
-          </label>
-          <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-primary)] pt-1">
-            <Lock className="w-3.5 h-3.5 text-[var(--accent)]" />
-            Orbiter Remote Browser Guardrails
-          </div>
-          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-            Local Loopback CDP Port (optional, 127.0.0.1 only)
-            <input
-              type="number"
-              value={cdpPort}
-              onChange={(e) => setCdpPort(e.target.value)}
-              placeholder="9222"
-              className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
-            />
-          </label>
-          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-            Allowed Browser Domains (comma-separated, empty = current tab only)
-            <input
-              type="text"
-              value={domains}
-              onChange={(e) => setDomains(e.target.value)}
-              placeholder="*.example.com, localhost"
-              className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
-            />
-          </label>
-          <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={allowBrowserDefault}
-              onChange={(e) => setAllowBrowserDefault(e.target.checked)}
-            />
-            Allow Orbiter remote browser automatically on legacy unattended connections (default: OFF)
-          </label>
-          <div className="flex items-center justify-between pt-1">
-            <span className="text-[12px] text-[var(--status-success)]">{msg ?? ""}</span>
-            <Button variant="primary" size="sm" onClick={() => void saveSettings()}>
-              Save Settings
-            </Button>
-          </div>
-        </section>
+            <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={startOnBoot}
+                onChange={(e) => setStartOnBoot(e.target.checked)}
+              />
+              Start Orbidesk automatically when OS starts (minimized to tray)
+            </label>
+            <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={minimizeToTray}
+                onChange={(e) => setMinimizeToTray(e.target.checked)}
+              />
+              Minimize to system tray when closing window
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              Local Loopback CDP Port (optional, 127.0.0.1 only)
+              <input
+                type="number"
+                value={cdpPort}
+                onChange={(e) => setCdpPort(e.target.value)}
+                placeholder="9222"
+                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              Allowed Browser Domains (comma-separated, empty = current tab only)
+              <input
+                type="text"
+                value={domains}
+                onChange={(e) => setDomains(e.target.value)}
+                placeholder="*.example.com, localhost"
+                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={allowBrowserDefault}
+                onChange={(e) => setAllowBrowserDefault(e.target.checked)}
+              />
+              Allow Orbiter remote browser automatically on legacy unattended connections (default: OFF)
+            </label>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[12px] text-[var(--status-success)]">{msg ?? ""}</span>
+              <Button variant="primary" size="sm" onClick={() => void saveSettings()}>
+                Save Policies
+              </Button>
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );

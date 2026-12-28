@@ -103,3 +103,18 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 - `orbidesk-proto`: `frame_roundtrip_and_oversized_rejection ... ok`, `malformed_bytes_fail_cleanly ... ok`, `permissions_default_deny_and_intersect ... ok`, `peer_id_is_deterministic_and_formatted ... ok`
 - `orbidesk-relay`: `end_to_end_noise_xx_through_zero_knowledge_relay ... ok`
 - `orbidesk.exe mcp` smoke test: returned valid JSON-RPC 2.0 `tools/list` with all 9 tools.
+
+---
+
+## 8. Incremental Security Audit — `v0.4.0` (Iteration 1: HD 60 FPS GPU H.264 + UX IT Redesign)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. `unsafe` Isolation** | **PASS** | `#![forbid(unsafe_code)]` enforced in **8 / 9 crates**. New Windows Media Foundation H.264 encoder ([`h264_mf.rs`](crates/orbidesk-platform/src/h264_mf.rs)) and DXGI `GetFrameDirtyRects` ([`windows_impl.rs`](crates/orbidesk-platform/src/windows_impl.rs)) are 100% isolated inside `orbidesk-platform` with explicit `// SAFETY:` comments on every `unsafe` block. |
+| **2. Memory & Buffer Bounds** | **PASS** | `MAX_H264_FRAME_BYTES = 4 MiB` enforced on Media Foundation output buffer allocation & slice readback; DXGI dirty-rect metadata buffer clamped to `64 KiB`; `MAX_FRAME_BYTES = 16 MiB` enforced prior to deserialization on all binary Video/H.264/Audio frames. |
+| **3. E2EE & Key Rotation** | **PASS** | H.264 Annex-B bitstreams (`FrameCodec::H264AnnexB`), LZ4 tiles, and WASAPI audio all travel strictly inside `Noise_XX_25519_ChaChaPoly_BLAKE2s` with synchronized automatic key ratcheting every **5 min or 64 MiB** (`Noise Spec §11.3`, verified by `noise_rekey_ratchet_roundtrip` and `duplex_noise_handshake_and_split_streams`). |
+| **4. Default-Deny Permissions** | **PASS** | Verified by `permissions_default_deny_and_intersect`: `view_screen`, `input_control`, `audio`, `file_transfer`, `remote_browser`, `elevated_uac`, and `lock_local_input` all default to `false`. |
+| **5. Frontend & WebCodecs Hardening** | **PASS** | **0 dangerous DOM sinks** (`innerHTML`, `outerHTML`, `dangerouslySetInnerHTML`, `eval(`, `document.write`) across `frontend/src/`. WebCodecs `VideoDecoder` requires an explicit keyframe before decoding delta chunks, closes every `VideoFrame` deterministically, and operates under strict CSP (`script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`). |
+| **6. Peer Metadata Sanitization** | **PASS** | `/api/peers/:id/meta` is protected by `api_auth_guard` (constant-time `X-Orbidesk-Token` + `Sec-Fetch-Site` check) and caps tag lists to 12 trimmed non-empty strings. |
+| **7. Build & Static Analysis** | **PASS** | `pnpm --dir frontend run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo build --release --workspace` all passed with 0 warnings/errors. |
+

@@ -128,6 +128,9 @@ pub struct PermissionSet {
     /// Elevated UAC interaction — MUST default to false.
     #[serde(default)]
     pub elevated_uac: bool,
+    /// Lock local user keyboard/mouse during IT session — MUST default to false.
+    #[serde(default)]
+    pub lock_local_input: bool,
     /// Allowed domains when remote_browser is enabled (empty = current tab only or host scope).
     #[serde(default)]
     pub browser_allowed_domains: Vec<String>,
@@ -149,6 +152,7 @@ impl PermissionSet {
             audio: false,
             remote_browser: false,
             elevated_uac: false,
+            lock_local_input: false,
             browser_allowed_domains: Vec::new(),
         }
     }
@@ -169,6 +173,7 @@ impl PermissionSet {
             audio: true,
             remote_browser: false,
             elevated_uac: false,
+            lock_local_input: false,
             browser_allowed_domains: Vec::new(),
         }
     }
@@ -182,6 +187,7 @@ impl PermissionSet {
             audio: true,
             remote_browser: true,
             elevated_uac: false,
+            lock_local_input: false,
             browser_allowed_domains: allowed_domains,
         }
     }
@@ -197,6 +203,7 @@ impl PermissionSet {
             audio: true,
             remote_browser: true,
             elevated_uac: true,
+            lock_local_input: true,
             browser_allowed_domains: allowed_domains,
         }
     }
@@ -216,6 +223,7 @@ impl PermissionSet {
             audio: self.audio && granted.audio,
             remote_browser: self.remote_browser && granted.remote_browser,
             elevated_uac: self.elevated_uac && granted.elevated_uac,
+            lock_local_input: self.lock_local_input && granted.lock_local_input,
             browser_allowed_domains: domains,
         }
     }
@@ -235,6 +243,9 @@ pub struct MonitorInfo {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CodecMode {
+    /// Hardware-accelerated H.264 60 FPS low-latency stream (Windows Media Foundation -> WebCodecs),
+    /// with transparent fallback to `Balanced` if GPU H.264 is unavailable.
+    Hd60,
     /// Lossless LZ4 dirty-tile mode — sharp text for code, terminals, browsers.
     CrispText,
     /// Adaptive JPEG dirty-tile mode — balanced sharpness & bandwidth.
@@ -249,6 +260,7 @@ pub enum FrameCodec {
     JpegFull,
     JpegTiles,
     Lz4BgraTiles,
+    H264AnnexB,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,6 +516,7 @@ pub fn encode_wire_binary(msg: &WireMessage) -> Result<Vec<u8>, ProtoError> {
                 FrameCodec::JpegFull => 0u8,
                 FrameCodec::JpegTiles => 1u8,
                 FrameCodec::Lz4BgraTiles => 2u8,
+                FrameCodec::H264AnnexB => 3u8,
             };
             out.push(codec_byte);
             out.push(u8::from(pkt.is_keyframe));
@@ -570,6 +583,7 @@ pub fn decode_wire_binary(payload: &[u8]) -> Result<WireMessage, ProtoError> {
                 0 => FrameCodec::JpegFull,
                 1 => FrameCodec::JpegTiles,
                 2 => FrameCodec::Lz4BgraTiles,
+                3 => FrameCodec::H264AnnexB,
                 _ => return Err(ProtoError::IncompleteHeader),
             };
             let is_keyframe = payload[22] != 0;
@@ -712,6 +726,7 @@ mod tests {
         assert!(!def.audio);
         assert!(!def.remote_browser);
         assert!(!def.elevated_uac);
+        assert!(!def.lock_local_input);
 
         let req = PermissionSet::control_with_browser(vec!["example.com".into()]);
         let granted = PermissionSet::view_only();

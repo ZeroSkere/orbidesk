@@ -44,17 +44,21 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
   const secDialogRef = useRef<HTMLDialogElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  // Web Audio playback + MediaRecorder refs
+  // Web Audio playback + WebCodecs H.264 + MediaRecorder refs
   const audioCtxRef = useRef<AudioContext | null>(null);
   const audioGainRef = useRef<GainNode | null>(null);
   const audioRecDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const nextAudioTimeRef = useRef<number>(0);
+  const videoDecoderRef = useRef<VideoDecoder | null>(null);
+  const h264HasKeyRef = useRef<boolean>(false);
+  const h264TsRef = useRef<number>(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
 
   const [fitMode, setFitMode] = useState(true);
   const [browserOpen, setBrowserOpen] = useState(session.permissions.remote_browser);
   const [quality, setQuality] = useState<SessionSnapshot["codec_mode"]>(session.codec_mode);
+  const [maxWidth, setMaxWidth] = useState<number>(1920);
   const [audioMuted, setAudioMuted] = useState(!session.audio_enabled);
   const [recording, setRecording] = useState(false);
   const [recSeconds, setRecSeconds] = useState(0);
@@ -220,7 +224,56 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
           pos += len;
         }
 
-        if (codec === 2) {
+        if ((codec === 3 || codec === 4) && tiles.length > 0 && "VideoDecoder" in window) {
+          // Hardware-accelerated H.264 Annex-B via WebCodecs VideoDecoder (60 FPS HD)
+          const isKey = codec === 4;
+          if (!videoDecoderRef.current || videoDecoderRef.current.state === "closed") {
+            h264HasKeyRef.current = false;
+            const dec = new VideoDecoder({
+              output: (vframe) => {
+                const c = canvasRef.current;
+                const g = c?.getContext("2d");
+                if (c && g) {
+                  if (c.width !== vframe.displayWidth || c.height !== vframe.displayHeight) {
+                    c.width = vframe.displayWidth;
+                    c.height = vframe.displayHeight;
+                  }
+                  g.drawImage(vframe, 0, 0);
+                }
+                vframe.close();
+              },
+              error: () => {
+                h264HasKeyRef.current = false;
+              },
+            });
+            dec.configure({
+              codec: "avc1.4D4028",
+              hardwareAcceleration: "prefer-hardware",
+              optimizeForLatency: true,
+            });
+            videoDecoderRef.current = dec;
+          }
+          if (isKey) {
+            h264HasKeyRef.current = true;
+          }
+          if (h264HasKeyRef.current && videoDecoderRef.current.state === "configured") {
+            try {
+              const raw = tiles[0].bytes;
+              const copy = new Uint8Array(raw.byteLength);
+              copy.set(raw);
+              h264TsRef.current += 16_666;
+              videoDecoderRef.current.decode(
+                new EncodedVideoChunk({
+                  type: isKey ? "key" : "delta",
+                  timestamp: h264TsRef.current,
+                  data: copy,
+                }),
+              );
+            } catch {
+              h264HasKeyRef.current = false;
+            }
+          }
+        } else if (codec === 2) {
           // Lossless Crisp LZ4 (decompressed to RGBA in local Rust server)
           for (const t of tiles) {
             if (t.bytes.byteLength === t.w * t.h * 4) {
@@ -287,11 +340,15 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
     };
   }, [session.id, session.direction, pausedByVisibility]);
 
-  // Cleanup AudioContext & MediaRecorder on unmount
+  // Cleanup AudioContext, WebCodecs VideoDecoder & MediaRecorder on unmount
   useEffect(() => {
     return () => {
       if (recorderRef.current && recorderRef.current.state !== "inactive") {
         recorderRef.current.stop();
+      }
+      if (videoDecoderRef.current && videoDecoderRef.current.state !== "closed") {
+        videoDecoderRef.current.close();
+        videoDecoderRef.current = null;
       }
       if (audioCtxRef.current) {
         void audioCtxRef.current.close();
@@ -316,18 +373,20 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
     };
   };
 
-  const changeQuality = async (mode: SessionSnapshot["codec_mode"]) => {
+  const changeQuality = async (mode: SessionSnapshot["codec_mode"], widthOverride?: number) => {
+    const targetWidth = widthOverride ?? maxWidth;
     setQuality(mode);
+    if (widthOverride !== undefined) setMaxWidth(widthOverride);
     await apiFetch(`/api/sessions/${session.id}/quality`, {
       method: "POST",
       body: JSON.stringify({
         mode,
-        max_fps: mode === "Fast" ? 60 : mode === "Balanced" ? 30 : 24,
-        jpeg_quality: mode === "Fast" ? 65 : 80,
-        max_width: 1920,
+        max_fps: mode === "Hd60" || mode === "Fast" ? 60 : mode === "Balanced" ? 30 : 24,
+        jpeg_quality: mode === "Fast" ? 65 : 82,
+        max_width: targetWidth,
       }),
     }).catch(() => undefined);
-    setStatusMsg(`Codec set to ${mode}`);
+    setStatusMsg(`Codec set to ${mode} (${targetWidth === 0 ? "Native HD" : `${targetWidth}px`})`);
   };
 
   const selectMonitor = async (monitorIndex: number) => {
@@ -528,15 +587,44 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
         className="h-9 px-3 bg-[var(--bg-canvas)] border-b border-[var(--border-muted)] flex items-center gap-1.5 shrink-0 overflow-x-auto"
       >
         <div role="group" aria-label="Codec mode" className="flex items-center gap-1">
-          {(["CrispText", "Balanced", "Fast"] as const).map((mode) => (
+          {(["Hd60", "CrispText", "Balanced", "Fast"] as const).map((mode) => (
             <Button
               key={mode}
               size="xs"
               variant="secondary"
               aria-pressed={quality === mode}
+              title={
+                mode === "Hd60"
+                  ? "Hardware GPU H.264 60 FPS (auto-fallback to Balanced)"
+                  : mode === "CrispText"
+                    ? "Lossless LZ4 text mode"
+                    : undefined
+              }
               onClick={() => void changeQuality(mode)}
             >
-              {mode === "CrispText" ? "Crisp LZ4" : mode}
+              {mode === "Hd60" ? "HD 60" : mode === "CrispText" ? "Crisp LZ4" : mode}
+            </Button>
+          ))}
+        </div>
+
+        <span role="separator" aria-orientation="vertical" />
+
+        <div role="group" aria-label="Resolution" className="flex items-center gap-1">
+          {(
+            [
+              { w: 0, label: "Native" },
+              { w: 1920, label: "1080p" },
+              { w: 1280, label: "720p" },
+            ] as const
+          ).map((res) => (
+            <Button
+              key={res.w}
+              size="xs"
+              variant="ghost"
+              aria-pressed={maxWidth === res.w}
+              onClick={() => void changeQuality(quality, res.w)}
+            >
+              {res.label}
             </Button>
           ))}
         </div>

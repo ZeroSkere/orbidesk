@@ -51,6 +51,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/peers/:id/mac", post(api_set_peer_mac))
         .route("/api/peers/:id/favorite", post(api_toggle_favorite))
         .route("/api/peers/:id/alias", post(api_set_peer_alias))
+        .route("/api/peers/:id/meta", post(api_update_peer_meta))
         .route("/api/sessions/:id/disconnect", post(api_disconnect))
         .route("/api/sessions/:id/approve", post(api_approve))
         .route("/api/sessions/:id/permissions", post(api_update_permissions))
@@ -293,6 +294,51 @@ async fn api_set_peer_alias(
     let mut cfg = state.core.config.write().await;
     if let Some(peer) = cfg.saved_peers.iter_mut().find(|p| p.id == id) {
         peer.alias = cleaned;
+        let _ = save_config(&cfg);
+        return Json(json!({ "ok": true })).into_response();
+    }
+    (StatusCode::NOT_FOUND, "peer not found").into_response()
+}
+
+#[derive(Deserialize)]
+struct PeerMetaBody {
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    group: Option<Option<String>>,
+    #[serde(default)]
+    mac_addr: Option<Option<String>>,
+}
+
+async fn api_update_peer_meta(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<PeerMetaBody>,
+) -> Response {
+    let mut cfg = state.core.config.write().await;
+    if let Some(peer) = cfg.saved_peers.iter_mut().find(|p| p.id == id) {
+        if let Some(alias) = body.alias {
+            let trimmed = alias.trim().to_string();
+            if !trimmed.is_empty() {
+                peer.alias = trimmed;
+            }
+        }
+        if let Some(tags) = body.tags {
+            peer.tags = tags
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .take(12)
+                .collect();
+        }
+        if let Some(group) = body.group {
+            peer.group = group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        }
+        if let Some(mac) = body.mac_addr {
+            peer.mac_addr = mac.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        }
         let _ = save_config(&cfg);
         return Json(json!({ "ok": true })).into_response();
     }
@@ -728,6 +774,13 @@ async fn ws_session(
                                 FrameCodec::JpegFull => 0,
                                 FrameCodec::JpegTiles => 1,
                                 FrameCodec::Lz4BgraTiles => 2,
+                                FrameCodec::H264AnnexB => {
+                                    if packet.is_keyframe {
+                                        4
+                                    } else {
+                                        3
+                                    }
+                                }
                             };
                             let mut decoded_tiles: Vec<(u32, u32, u32, u32, Vec<u8>)> = Vec::with_capacity(packet.tiles.len());
                             let mut est_size = 14usize;

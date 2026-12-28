@@ -206,18 +206,57 @@ impl WindowsCapturer {
                 state.context.Unmap(staging, 0);
             }
 
+            // Query real DXGI dirty rectangles from GPU compositor metadata (bounded to 64 KiB)
+            let mut dirty_rects = Vec::new();
+            let meta_bytes = (frame_info.TotalMetadataBufferSize as usize).min(64 * 1024);
+            let rect_size = std::mem::size_of::<RECT>();
+            if meta_bytes >= rect_size {
+                let max_rects = meta_bytes / rect_size;
+                let mut raw_rects = vec![RECT::default(); max_rects];
+                let mut required: u32 = 0;
+                // SAFETY: `raw_rects` has capacity for `max_rects * size_of::<RECT>()` writable bytes
+                // and `state.duplication` holds the currently acquired frame until `ReleaseFrame`.
+                let ok = unsafe {
+                    state.duplication.GetFrameDirtyRects(
+                        (max_rects * rect_size) as u32,
+                        raw_rects.as_mut_ptr(),
+                        &mut required,
+                    )
+                };
+                if ok.is_ok() {
+                    let count = ((required as usize) / rect_size).min(max_rects);
+                    for r in &raw_rects[..count] {
+                        let rx = r.left.max(0) as u32;
+                        let ry = r.top.max(0) as u32;
+                        let rw = (r.right - r.left).max(0) as u32;
+                        let rh = (r.bottom - r.top).max(0) as u32;
+                        if rw > 0 && rh > 0 {
+                            dirty_rects.push(DirtyRect {
+                                x: rx.min(w),
+                                y: ry.min(h),
+                                width: rw.min(w.saturating_sub(rx)),
+                                height: rh.min(h.saturating_sub(ry)),
+                            });
+                        }
+                    }
+                }
+            }
+            if dirty_rects.is_empty() {
+                dirty_rects.push(DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                });
+            }
+
             let frame_hash = fast_frame_hash(&bgra);
             self.last_bgra = Some(bgra.clone());
             Ok(CapturedFrame {
                 width: w,
                 height: h,
                 bgra,
-                dirty_rects: vec![DirtyRect {
-                    x: 0,
-                    y: 0,
-                    width: w,
-                    height: h,
-                }],
+                dirty_rects,
                 frame_hash,
                 backend: "dxgi",
             })

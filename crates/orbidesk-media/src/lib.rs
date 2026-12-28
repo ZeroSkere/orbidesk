@@ -146,7 +146,7 @@ impl FrameEncoder {
 
                 let data = match self.config.mode {
                     CodecMode::CrispText => lz4_flex::compress_prepend_size(&tile_bgra),
-                    CodecMode::Balanced | CodecMode::Fast => {
+                    CodecMode::Hd60 | CodecMode::Balanced | CodecMode::Fast => {
                         let rgb = bgra_to_rgb(&tile_bgra, tw, th);
                         encode_jpeg_rgb(&rgb, tw, th, self.config.jpeg_quality)?
                     }
@@ -167,7 +167,7 @@ impl FrameEncoder {
 
         let codec = match self.config.mode {
             CodecMode::CrispText => FrameCodec::Lz4BgraTiles,
-            CodecMode::Balanced | CodecMode::Fast => FrameCodec::JpegTiles,
+            CodecMode::Hd60 | CodecMode::Balanced | CodecMode::Fast => FrameCodec::JpegTiles,
         };
 
         Ok(Some(VideoFramePacket {

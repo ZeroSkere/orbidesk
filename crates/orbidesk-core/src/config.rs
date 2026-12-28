@@ -20,6 +20,10 @@ pub struct SavedPeer {
     pub last_connected_ms: Option<u128>,
     #[serde(default)]
     pub default_browser: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 fn default_true() -> bool {
