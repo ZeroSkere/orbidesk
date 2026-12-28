@@ -9,6 +9,7 @@ description = "Session orchestration, safety policy, audit log, config, and host
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 lz4_flex.workspace = true

@@ -118,3 +118,16 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 | **6. Peer Metadata Sanitization** | **PASS** | `/api/peers/:id/meta` is protected by `api_auth_guard` (constant-time `X-Orbidesk-Token` + `Sec-Fetch-Site` check) and caps tag lists to 12 trimmed non-empty strings. |
 | **7. Build & Static Analysis** | **PASS** | `pnpm --dir frontend run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo build --release --workspace` all passed with 0 warnings/errors. |
 
+---
+
+## 9. Incremental Security Audit — `v0.5.0` (Iteration 2: Sandboxed File Transfer, Auto-Clipboard & E2EE Chat)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. `unsafe` Isolation** | **PASS** | `#![forbid(unsafe_code)]` remains enforced in **8 / 9 crates** including the new [`files.rs`](crates/orbidesk-core/src/files.rs) transfer engine. Zero new `unsafe` blocks added. |
+| **2. Anti-Path Traversal & Symlink Escape** | **PASS** | [`safe_resolve_path`](crates/orbidesk-core/src/files.rs) rejects `..`, absolute paths, Windows drive/ADS (`:`), and null bytes, and canonicalizes both root and target to verify containment. Verified by 4 adversarial unit tests (`path_traversal_attacks_are_rejected`, `symlink_escape_is_rejected`, `filename_sanitization_blocks_separators_and_ads`, `resumable_chunked_transfer_verifies_blake3_and_rejects_corruption`). |
+| **3. Integrity & Size Bounds** | **PASS** | Single-file cap `MAX_TRANSFER_FILE_BYTES = 2 GiB`, chunk size `256 KiB`, directory listing cap `500` entries, strict sequential `offset` validation, and full-file `BLAKE3` integrity verification before promoting `.part` files; corrupted files are deleted automatically. |
+| **4. Default-Deny Permission Gating** | **PASS** | Host rejects `FileOp::ListReq`, `FileOp::DownloadReq`, and `WireMessage::File` unless `permissions.file_transfer == true` (default `false`), logging every allow/deny/error to the tamper-evident JSONL audit log. |
+| **5. Privacy-Filtered Auto-Clipboard** | **PASS** | Bidirectional auto-clipboard (opt-in, default `false`) caps payload at `256 KiB`, skips syncing whenever `check_input_policy` detects a password manager or credential window, and prevents echo loops via `BLAKE3` digest comparison. |
+| **6. E2EE Chat & XSS Protection** | **PASS** | `ControlMessage::ChatMessage` travels strictly inside the `Noise_XX` tunnel (never persisted on the relay), is capped at `4,096` chars and `200` history items, and renders as plain JSX text with **0 dangerous DOM sinks** (`innerHTML`, `dangerouslySetInnerHTML`, `eval`). |
+| **7. Hidden Default Relay & Local API Auth** | **PASS** | Default cloud relay URL is hidden from `/api/status` and the frontend UI (`relay_mode: "cloud" | "custom" | "disabled"`). All new `/api/sessions/:id/{chat,auto-clipboard,files*}` endpoints sit behind `api_auth_guard` (constant-time `X-Orbidesk-Token` + `Sec-Fetch-Site`), with upload body limit scoped exclusively to `/files/upload`. |

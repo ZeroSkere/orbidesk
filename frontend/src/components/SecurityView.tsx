@@ -7,7 +7,6 @@ import {
   KeyRound,
   Lock,
   RefreshCw,
-  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sliders,
@@ -36,7 +35,10 @@ const DEFAULT_DENY_PERMS: PermissionSet = {
 
 export function SecurityView({ status, onRefresh }: SecurityViewProps) {
   const [activeTab, setActiveTab] = useState<SecurityTab>("diagnostics");
-  const [relay, setRelay] = useState(status.relay_addr ?? "");
+  const [relayMode, setRelayMode] = useState<"cloud" | "custom" | "disabled">(
+    status.relay_mode ?? "cloud",
+  );
+  const [relay, setRelay] = useState(status.relay_mode === "custom" ? (status.relay_addr ?? "") : "");
   const [relayToken, setRelayToken] = useState("");
   const [startOnBoot, setStartOnBoot] = useState(status.start_on_boot);
   const [minimizeToTray, setMinimizeToTray] = useState(status.minimize_to_tray);
@@ -63,7 +65,7 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
 
   useEffect(() => {
     void loadHealth();
-  }, [loadHealth, status.unattended_enabled, status.relay_addr, status.relay_status]);
+  }, [loadHealth, status.unattended_enabled, status.relay_mode, status.relay_addr, status.relay_status]);
 
   const copyCommand = async (id: string, cmd: string) => {
     try {
@@ -120,10 +122,15 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
 
   const saveSettings = async () => {
     setMsg(null);
+    if (relayMode === "custom" && !relay.trim()) {
+      setMsg("Enter your custom relay URL (wss://… or host:port).");
+      return;
+    }
     const payload: Record<string, unknown> = {
       start_on_boot: startOnBoot,
       minimize_to_tray: minimizeToTray,
-      relay_addr: relay.trim() || null,
+      relay_mode: relayMode,
+      relay_addr: relayMode === "custom" ? relay.trim() || null : null,
       cdp_port: cdpPort.trim() ? Number(cdpPort.trim()) : null,
       allow_browser_by_default: allowBrowserDefault,
       browser_allowed_domains: domains
@@ -132,7 +139,7 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
         .filter(Boolean),
       unattended_permissions: unattendedPerms,
     };
-    if (relayToken.trim()) {
+    if (relayMode === "custom" && relayToken.trim()) {
       payload.relay_token = relayToken.trim();
     }
     await apiFetch("/api/security/settings", {
@@ -426,9 +433,11 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
                   Zero-Knowledge Relay Server Configuration Guide
                 </div>
                 <p className="text-[var(--text-secondary)] m-0 leading-relaxed">
-                  Orbidesk ships preconfigured with the default Cloudflare Workers cloud relay (
-                  <span className="font-mono-tech text-[var(--text-primary)]">{status.default_relay_url}</span>
-                  ). All traffic is end-to-end encrypted with Noise_XX before leaving your device — the relay only forwards opaque ciphertext.
+                  Orbidesk includes an automatic zero-knowledge Cloud Relay ready out of the box.
+                  All traffic is end-to-end encrypted with Noise_XX before leaving your device — the
+                  relay only forwards opaque ciphertext. Switch to{" "}
+                  <strong className="text-[var(--text-primary)]">Custom Relay</strong> below if you
+                  prefer to host your own server.
                 </p>
 
                 <div className="flex flex-col gap-1.5">
@@ -472,37 +481,79 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
               </div>
             )}
 
-            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-              <span className="flex items-center justify-between">
-                <span>Zero-Knowledge Relay Server (wss:// URL or host:port)</span>
-                <button
-                  type="button"
-                  onClick={() => setRelay(status.default_relay_url)}
-                  className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer bg-transparent border-0 p-0 inline-flex items-center gap-1"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  Restore Default Cloud Relay
-                </button>
-              </span>
-              <input
-                type="text"
-                value={relay}
-                onChange={(e) => setRelay(e.target.value)}
-                placeholder={status.default_relay_url}
-                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-              Relay Access Token (optional, matches Worker secret RELAY_TOKEN)
-              <input
-                type="password"
-                value={relayToken}
-                onChange={(e) => setRelayToken(e.target.value)}
-                placeholder={status.has_relay_token ? "Configured (leave blank to keep)" : "Optional shared secret"}
-                autoComplete="off"
-                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
-              />
-            </label>
+            <div role="radiogroup" aria-label="Relay mode" className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  {
+                    id: "cloud" as const,
+                    title: "Automatic Cloud Relay",
+                    desc: "Zero-config managed E2EE relay (recommended).",
+                  },
+                  {
+                    id: "custom" as const,
+                    title: "Custom Relay (Self-Hosted)",
+                    desc: "Use your own wss:// Worker or TCP relay server.",
+                  },
+                  {
+                    id: "disabled" as const,
+                    title: "LAN Only (Disabled)",
+                    desc: "Direct local network connections only.",
+                  },
+                ]
+              ).map((opt) => {
+                const selected = relayMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setRelayMode(opt.id)}
+                    className={`text-left p-3 rounded-[var(--radius-md)] border cursor-pointer transition-colors ${
+                      selected
+                        ? "bg-[var(--bg-elevated)] border-[var(--accent)]"
+                        : "bg-[var(--bg-canvas)] border-[var(--border-muted)] hover-surface"
+                    }`}
+                  >
+                    <div className="text-[12px] font-semibold text-[var(--text-primary)]">
+                      {opt.title}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 leading-snug">
+                      {opt.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {relayMode === "custom" && (
+              <>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  <span>Custom Relay Server (wss:// URL or host:port)</span>
+                  <input
+                    type="text"
+                    value={relay}
+                    onChange={(e) => setRelay(e.target.value)}
+                    placeholder="wss://relay.yourdomain.com or 192.168.1.10:21116"
+                    className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  Relay Access Token (optional, matches Worker secret RELAY_TOKEN)
+                  <input
+                    type="password"
+                    value={relayToken}
+                    onChange={(e) => setRelayToken(e.target.value)}
+                    placeholder={
+                      status.has_relay_token ? "Configured (leave blank to keep)" : "Optional shared secret"
+                    }
+                    autoComplete="off"
+                    className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+                  />
+                </label>
+              </>
+            )}
+
             <div className="flex items-center justify-between pt-1">
               <span className="text-[12px] text-[var(--status-success)]">{msg ?? ""}</span>
               <Button variant="primary" size="sm" onClick={() => void saveSettings()}>

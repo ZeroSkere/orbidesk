@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod files;
 pub mod safety;
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use config::{load_config, load_or_create_identity, load_unattended_hash, save_config, AppConfig, SavedPeer};
+use files::{
+    blake3_bytes_hex, blake3_file_hex, default_file_root, downloads_dir, list_directory,
+    read_file_chunk, safe_resolve_path, sanitize_file_name, IncomingTransfer, FILE_CHUNK_SIZE,
+};
 use orbidesk_browser::{BrowserPolicy, BrowserScope, LocalBrowserBridge};
 use orbidesk_crypto::{IdentityKeypair, PasswordAuth, RateLimiter};
 use orbidesk_media::{AdaptiveController, EncoderConfig, FrameDecoder, FrameEncoder};
@@ -24,8 +29,9 @@ use orbidesk_platform::{
 };
 use orbidesk_proto::{
     AudioFramePacket, AuthProof, BrowserAction, BrowserTabState, BrowserWireRequest,
-    BrowserWireResponse, CodecMode, ControlMessage, DirtyTile, FrameCodec, InputEvent, MonitorInfo,
-    PeerId, PermissionSet, TransportMode, VideoFramePacket, WireMessage, PROTOCOL_VERSION,
+    BrowserWireResponse, CodecMode, ControlMessage, DirtyTile, FileChunk, FileEntry, FileOp,
+    FrameCodec, InputEvent, MonitorInfo, PeerId, PermissionSet, TransportMode, VideoFramePacket,
+    WireMessage, PROTOCOL_VERSION,
 };
 use safety::{check_input_policy, now_ms, record_audit};
 use serde::{Deserialize, Serialize};
@@ -38,6 +44,32 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
 use tracing::{info, warn};
 use uuid::Uuid;
+
+const MAX_CHAT_MESSAGE_CHARS: usize = 4096;
+const MAX_CHAT_HISTORY: usize = 200;
+const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+const MAX_TRANSFER_HISTORY: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatEntry {
+    pub id: Uuid,
+    pub sender: String,
+    pub text: String,
+    pub ts_ms: u64,
+    pub from_self: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileTransferProgress {
+    pub transfer_id: Uuid,
+    pub file_name: String,
+    pub direction: String, // "download" | "upload"
+    pub transferred: u64,
+    pub total_size: u64,
+    pub status: String, // "active" | "done" | "error"
+    pub saved_path: Option<String>,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -52,6 +84,7 @@ pub struct SessionSnapshot {
     pub key_epoch: u64,
     pub last_rekey_ms: Option<u128>,
     pub audio_enabled: bool,
+    pub auto_clipboard: bool,
     pub status: String, // "connecting" | "awaiting_approval" | "connected" | "closed"
     pub permissions: PermissionSet,
     pub monitors: Vec<MonitorInfo>,
@@ -63,6 +96,8 @@ pub struct SessionSnapshot {
     pub remote_browser: BrowserTabState,
     pub last_frame_id: u64,
     pub key_warning: Option<String>,
+    pub chat_messages: Vec<ChatEntry>,
+    pub file_transfers: Vec<FileTransferProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +130,7 @@ pub struct SecurityHealthReport {
 }
 
 type FrameBuffer = Arc<Mutex<Option<(u64, Vec<u8>)>>>;
+type FileListWaiter = oneshot::Sender<Result<Vec<FileEntry>, String>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -104,6 +140,8 @@ pub enum CoreEvent {
     SessionClosed { session_id: String, reason: String },
     FrameReady { session_id: String, packet: VideoFramePacket },
     AudioReady { session_id: String, packet: AudioFramePacket },
+    ChatMessage { session_id: String, message: ChatEntry },
+    FileProgress { session_id: String, progress: FileTransferProgress },
     KillSwitchTriggered,
 }
 
@@ -112,6 +150,8 @@ struct ActiveClientHandle {
     control_tx: mpsc::Sender<WireMessage>,
     rekey_tx: mpsc::Sender<()>,
     browser_waiters: Arc<Mutex<HashMap<Uuid, oneshot::Sender<BrowserWireResponse>>>>,
+    file_list_waiters: Arc<Mutex<HashMap<Uuid, FileListWaiter>>>,
+    auto_clipboard: Arc<AtomicBool>,
     last_frame_jpeg: FrameBuffer,
 }
 
@@ -121,6 +161,7 @@ struct ActiveHostHandle {
     browser_policy: Arc<RwLock<BrowserPolicy>>,
     control_tx: mpsc::Sender<WireMessage>,
     rekey_tx: mpsc::Sender<()>,
+    auto_clipboard: Arc<AtomicBool>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -698,8 +739,10 @@ impl OrbideskCore {
         }));
         let perms = Arc::new(RwLock::new(effective.clone()));
         let (sd_tx, mut sd_rx) = watch::channel(false);
-        let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(128);
         let (rekey_tx, mut rekey_rx) = mpsc::channel::<()>(8);
+        let auto_clipboard = Arc::new(AtomicBool::new(false));
+        let last_clipboard_hash = Arc::new(Mutex::new([0u8; 32]));
 
         let snapshot = SessionSnapshot {
             id: session_id.clone(),
@@ -713,6 +756,7 @@ impl OrbideskCore {
             key_epoch: 1,
             last_rekey_ms: None,
             audio_enabled: effective.audio,
+            auto_clipboard: false,
             status: "connected".into(),
             permissions: effective,
             monitors: monitors.clone(),
@@ -724,6 +768,8 @@ impl OrbideskCore {
             remote_browser: self.browser_bridge.get_state(),
             last_frame_id: 0,
             key_warning,
+            chat_messages: Vec::new(),
+            file_transfers: Vec::new(),
         };
         self.hosts.write().await.insert(
             session_id.clone(),
@@ -733,6 +779,7 @@ impl OrbideskCore {
                 browser_policy: browser_policy.clone(),
                 control_tx: out_tx.clone(),
                 rekey_tx: rekey_tx.clone(),
+                auto_clipboard: auto_clipboard.clone(),
                 shutdown: sd_tx.clone(),
             },
         );
@@ -938,7 +985,52 @@ impl OrbideskCore {
             }
         });
 
+        // Host automatic clipboard sync task (with privacy filter & BLAKE3 echo-loop prevention)
+        let clip_out = out_tx.clone();
+        let clip_perms = perms.clone();
+        let clip_enabled = auto_clipboard.clone();
+        let clip_hash = last_clipboard_hash.clone();
+        let mut clip_sd = sd_rx.clone();
+        let clip_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = clip_sd.changed() => {
+                        if *clip_sd.borrow() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(900)) => {
+                        if !clip_enabled.load(Ordering::Relaxed) || !clip_perms.read().await.clipboard {
+                            continue;
+                        }
+                        let text_opt = tokio::task::spawn_blocking(|| {
+                            let active = active_window_info();
+                            if check_input_policy(&active.title, &active.process_name, None).is_err() {
+                                return None;
+                            }
+                            get_clipboard_text()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(text) = text_opt {
+                            if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+                                continue;
+                            }
+                            let digest = *blake3::hash(text.as_bytes()).as_bytes();
+                            let mut guard = clip_hash.lock().await;
+                            if *guard != digest {
+                                *guard = digest;
+                                drop(guard);
+                                let _ = clip_out
+                                    .try_send(WireMessage::Control(ControlMessage::ClipboardUpdate { text }));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let mut injector = NativeInput::new();
+        let mut incoming_files: HashMap<Uuid, IncomingTransfer> = HashMap::new();
         let close_reason: String;
 
         loop {
@@ -1006,6 +1098,295 @@ impl OrbideskCore {
                                 );
                                 let _ = out_tx.send(WireMessage::BrowserRes(Box::new(res))).await;
                             }
+                            WireMessage::FileOp(FileOp::ListReq { request_id, rel_path }) => {
+                                if !perms.read().await.file_transfer {
+                                    record_audit("file", "list_denied", &peer_id_str, &rel_path, "blocked", false);
+                                    let _ = out_tx
+                                        .send(WireMessage::FileOp(FileOp::ListRes {
+                                            request_id,
+                                            rel_path,
+                                            ok: false,
+                                            error: Some("file transfer permission denied by host".into()),
+                                            entries: Vec::new(),
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                let rel_clone = rel_path.clone();
+                                let listed = tokio::task::spawn_blocking(move || {
+                                    list_directory(&default_file_root(), &rel_clone)
+                                })
+                                .await;
+                                let res = match listed {
+                                    Ok(Ok(entries)) => FileOp::ListRes {
+                                        request_id,
+                                        rel_path,
+                                        ok: true,
+                                        error: None,
+                                        entries,
+                                    },
+                                    Ok(Err(e)) => {
+                                        record_audit("file", "list_error", &peer_id_str, &e.to_string(), "blocked", false);
+                                        FileOp::ListRes {
+                                            request_id,
+                                            rel_path,
+                                            ok: false,
+                                            error: Some(e.to_string()),
+                                            entries: Vec::new(),
+                                        }
+                                    }
+                                    Err(e) => FileOp::ListRes {
+                                        request_id,
+                                        rel_path,
+                                        ok: false,
+                                        error: Some(e.to_string()),
+                                        entries: Vec::new(),
+                                    },
+                                };
+                                let _ = out_tx.send(WireMessage::FileOp(res)).await;
+                            }
+                            WireMessage::FileOp(FileOp::DownloadReq {
+                                transfer_id,
+                                rel_path,
+                                resume_offset,
+                            }) => {
+                                if !perms.read().await.file_transfer {
+                                    record_audit("file", "download_denied", &peer_id_str, &rel_path, "blocked", false);
+                                    let _ = out_tx
+                                        .send(WireMessage::FileOp(FileOp::TransferAck {
+                                            transfer_id,
+                                            ok: false,
+                                            next_offset: 0,
+                                            error: Some("file transfer permission denied by host".into()),
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                let dl_tx = out_tx.clone();
+                                let dl_peer = peer_id_str.clone();
+                                tokio::spawn(async move {
+                                    let rel_for_prep = rel_path.clone();
+                                    let prep = tokio::task::spawn_blocking(move || -> Result<(std::path::PathBuf, String, u64, String)> {
+                                        let target = safe_resolve_path(&default_file_root(), &rel_for_prep)?;
+                                        if !target.is_file() {
+                                            return Err(anyhow!("requested path is not a regular file"));
+                                        }
+                                        let fname = target
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .ok_or_else(|| anyhow!("invalid file name"))?
+                                            .to_string();
+                                        let clean = sanitize_file_name(&fname)?;
+                                        let (total_size, hash_hex) = blake3_file_hex(&target)?;
+                                        Ok((target, clean, total_size, hash_hex))
+                                    })
+                                    .await;
+
+                                    let (target, file_name, total_size, hash_hex) = match prep {
+                                        Ok(Ok(v)) => v,
+                                        Ok(Err(e)) => {
+                                            record_audit("file", "download_error", &dl_peer, &e.to_string(), "blocked", false);
+                                            let _ = dl_tx
+                                                .send(WireMessage::FileOp(FileOp::TransferAck {
+                                                    transfer_id,
+                                                    ok: false,
+                                                    next_offset: 0,
+                                                    error: Some(e.to_string()),
+                                                }))
+                                                .await;
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            let _ = dl_tx
+                                                .send(WireMessage::FileOp(FileOp::TransferAck {
+                                                    transfer_id,
+                                                    ok: false,
+                                                    next_offset: 0,
+                                                    error: Some(e.to_string()),
+                                                }))
+                                                .await;
+                                            return;
+                                        }
+                                    };
+
+                                    record_audit(
+                                        "file",
+                                        "download_start",
+                                        &dl_peer,
+                                        &format!("{file_name} ({total_size} bytes, offset={resume_offset})"),
+                                        "ok",
+                                        false,
+                                    );
+
+                                    let mut offset = resume_offset.min(total_size);
+                                    loop {
+                                        let path_c = target.clone();
+                                        let chunk_res = tokio::task::spawn_blocking(move || {
+                                            read_file_chunk(&path_c, offset, FILE_CHUNK_SIZE)
+                                        })
+                                        .await;
+                                        let (data, eof) = match chunk_res {
+                                            Ok(Ok(v)) => v,
+                                            Ok(Err(e)) => {
+                                                let _ = dl_tx
+                                                    .send(WireMessage::FileOp(FileOp::TransferAck {
+                                                        transfer_id,
+                                                        ok: false,
+                                                        next_offset: offset,
+                                                        error: Some(e.to_string()),
+                                                    }))
+                                                    .await;
+                                                return;
+                                            }
+                                            Err(_) => return,
+                                        };
+                                        let sent_len = data.len() as u64;
+                                        let msg = WireMessage::File(FileChunk {
+                                            transfer_id,
+                                            file_name: file_name.clone(),
+                                            total_size,
+                                            sha256_hex: hash_hex.clone(),
+                                            offset,
+                                            data,
+                                            eof,
+                                        });
+                                        if dl_tx.send(msg).await.is_err() {
+                                            return;
+                                        }
+                                        offset += sent_len;
+                                        if eof {
+                                            break;
+                                        }
+                                    }
+                                    record_audit("file", "download_complete", &dl_peer, &file_name, "ok", false);
+                                });
+                            }
+                            WireMessage::File(chunk) => {
+                                if !perms.read().await.file_transfer {
+                                    record_audit("file", "upload_denied", &peer_id_str, &chunk.file_name, "blocked", false);
+                                    let _ = out_tx
+                                        .send(WireMessage::FileOp(FileOp::TransferAck {
+                                            transfer_id: chunk.transfer_id,
+                                            ok: false,
+                                            next_offset: 0,
+                                            error: Some("file transfer permission denied by host".into()),
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                let tid = chunk.transfer_id;
+                                if let std::collections::hash_map::Entry::Vacant(slot) = incoming_files.entry(tid) {
+                                    match IncomingTransfer::open(
+                                        &downloads_dir(),
+                                        tid,
+                                        &chunk.file_name,
+                                        chunk.total_size,
+                                        chunk.sha256_hex.clone(),
+                                    ) {
+                                        Ok(t) => {
+                                            record_audit(
+                                                "file",
+                                                "upload_start",
+                                                &peer_id_str,
+                                                &format!("{} ({} bytes)", t.file_name, t.total_size),
+                                                "ok",
+                                                false,
+                                            );
+                                            slot.insert(t);
+                                        }
+                                        Err(e) => {
+                                            let _ = out_tx
+                                                .send(WireMessage::FileOp(FileOp::TransferAck {
+                                                    transfer_id: tid,
+                                                    ok: false,
+                                                    next_offset: 0,
+                                                    error: Some(e.to_string()),
+                                                }))
+                                                .await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if let Some(transfer) = incoming_files.get_mut(&tid) {
+                                    match transfer.write_chunk(chunk.offset, &chunk.data, chunk.eof) {
+                                        Ok(Some(final_path)) => {
+                                            let fname = transfer.file_name.clone();
+                                            let total = transfer.total_size;
+                                            let saved = final_path.to_string_lossy().to_string();
+                                            incoming_files.remove(&tid);
+                                            record_audit("file", "upload_complete", &peer_id_str, &saved, "ok", false);
+                                            self.upsert_file_progress(
+                                                &session_id,
+                                                FileTransferProgress {
+                                                    transfer_id: tid,
+                                                    file_name: fname,
+                                                    direction: "upload".into(),
+                                                    transferred: total,
+                                                    total_size: total,
+                                                    status: "done".into(),
+                                                    saved_path: Some(saved),
+                                                    error: None,
+                                                },
+                                            )
+                                            .await;
+                                            let _ = out_tx
+                                                .send(WireMessage::FileOp(FileOp::TransferAck {
+                                                    transfer_id: tid,
+                                                    ok: true,
+                                                    next_offset: total,
+                                                    error: None,
+                                                }))
+                                                .await;
+                                        }
+                                        Ok(None) => {
+                                            self.upsert_file_progress(
+                                                &session_id,
+                                                FileTransferProgress {
+                                                    transfer_id: tid,
+                                                    file_name: transfer.file_name.clone(),
+                                                    direction: "upload".into(),
+                                                    transferred: transfer.bytes_written,
+                                                    total_size: transfer.total_size,
+                                                    status: "active".into(),
+                                                    saved_path: None,
+                                                    error: None,
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            let fname = transfer.file_name.clone();
+                                            let written = transfer.bytes_written;
+                                            let total = transfer.total_size;
+                                            transfer.abort();
+                                            incoming_files.remove(&tid);
+                                            record_audit("file", "upload_error", &peer_id_str, &e.to_string(), "error", false);
+                                            self.upsert_file_progress(
+                                                &session_id,
+                                                FileTransferProgress {
+                                                    transfer_id: tid,
+                                                    file_name: fname,
+                                                    direction: "upload".into(),
+                                                    transferred: written,
+                                                    total_size: total,
+                                                    status: "error".into(),
+                                                    saved_path: None,
+                                                    error: Some(e.to_string()),
+                                                },
+                                            )
+                                            .await;
+                                            let _ = out_tx
+                                                .send(WireMessage::FileOp(FileOp::TransferAck {
+                                                    transfer_id: tid,
+                                                    ok: false,
+                                                    next_offset: written,
+                                                    error: Some(e.to_string()),
+                                                }))
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
                             WireMessage::Control(ControlMessage::SelectMonitor { monitor_index }) => {
                                 *selected_monitor.write().await = monitor_index;
                                 force_keyframe_flag.store(true, Ordering::SeqCst);
@@ -1021,6 +1402,27 @@ impl OrbideskCore {
                                     let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
                                 }
                             }
+                            WireMessage::Control(ControlMessage::SetAutoClipboard { enabled }) => {
+                                auto_clipboard.store(enabled, Ordering::Relaxed);
+                                if let Some(h) = self.hosts.write().await.get_mut(&session_id) {
+                                    h.snapshot.auto_clipboard = enabled;
+                                    let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
+                                }
+                            }
+                            WireMessage::Control(ControlMessage::ChatMessage { id, sender, text, ts_ms }) => {
+                                let clean_text: String = text.chars().take(MAX_CHAT_MESSAGE_CHARS).collect();
+                                self.push_chat_entry(
+                                    &session_id,
+                                    ChatEntry {
+                                        id,
+                                        sender,
+                                        text: clean_text,
+                                        ts_ms,
+                                        from_self: false,
+                                    },
+                                )
+                                .await;
+                            }
                             WireMessage::Control(ControlMessage::QualityConfig { mode, max_fps, jpeg_quality, max_width }) => {
                                 *quality_cfg.write().await = (
                                     EncoderConfig {
@@ -1034,7 +1436,9 @@ impl OrbideskCore {
                                 force_keyframe_flag.store(true, Ordering::SeqCst);
                             }
                             WireMessage::Control(ControlMessage::ClipboardUpdate { text }) => {
-                                if perms.read().await.clipboard {
+                                if perms.read().await.clipboard && text.len() <= MAX_CLIPBOARD_BYTES {
+                                    let digest = *blake3::hash(text.as_bytes()).as_bytes();
+                                    *last_clipboard_hash.lock().await = digest;
                                     let _ = set_clipboard_text(&text);
                                 }
                             }
@@ -1056,11 +1460,15 @@ impl OrbideskCore {
             }
         }
 
+        for (_, t) in incoming_files.drain() {
+            t.abort();
+        }
         ks_stop.store(true, Ordering::Relaxed);
         let _ = sd_tx.send(true);
         injector.release_all_keys();
         cap_task.abort();
         audio_task.abort();
+        clip_task.abort();
         writer_task.abort();
         self.hosts.write().await.remove(&session_id);
         let _ = self.events_tx.send(CoreEvent::SessionClosed {
@@ -1296,6 +1704,7 @@ impl OrbideskCore {
             key_epoch: 1,
             last_rekey_ms: None,
             audio_enabled: granted_perms.audio,
+            auto_clipboard: false,
             status: "connected".into(),
             permissions: granted_perms,
             monitors,
@@ -1307,11 +1716,16 @@ impl OrbideskCore {
             remote_browser: BrowserTabState::default(),
             last_frame_id: 0,
             key_warning,
+            chat_messages: Vec::new(),
+            file_transfers: Vec::new(),
         };
 
         let (control_tx, mut control_rx) = mpsc::channel::<WireMessage>(128);
         let (rekey_tx, mut rekey_rx) = mpsc::channel::<()>(8);
         let browser_waiters = Arc::new(Mutex::new(HashMap::<Uuid, oneshot::Sender<BrowserWireResponse>>::new()));
+        let file_list_waiters = Arc::new(Mutex::new(HashMap::<Uuid, FileListWaiter>::new()));
+        let auto_clipboard = Arc::new(AtomicBool::new(false));
+        let last_clipboard_hash = Arc::new(Mutex::new([0u8; 32]));
         let decoder = Arc::new(Mutex::new(FrameDecoder::new()));
         let last_frame_jpeg = Arc::new(Mutex::new(None));
 
@@ -1322,6 +1736,8 @@ impl OrbideskCore {
                 control_tx: control_tx.clone(),
                 rekey_tx: rekey_tx.clone(),
                 browser_waiters: browser_waiters.clone(),
+                file_list_waiters: file_list_waiters.clone(),
+                auto_clipboard: auto_clipboard.clone(),
                 last_frame_jpeg: last_frame_jpeg.clone(),
             },
         );
@@ -1388,6 +1804,47 @@ impl OrbideskCore {
             }
         });
 
+        // Client automatic clipboard sync loop (privacy-filtered + BLAKE3 echo prevention)
+        let clip_tx = control_tx.clone();
+        let clip_enabled = auto_clipboard.clone();
+        let clip_hash = last_clipboard_hash.clone();
+        let client_clip_task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                if !clip_enabled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let text_opt = tokio::task::spawn_blocking(|| {
+                    let active = active_window_info();
+                    if check_input_policy(&active.title, &active.process_name, None).is_err() {
+                        return None;
+                    }
+                    get_clipboard_text()
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(text) = text_opt {
+                    if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+                        continue;
+                    }
+                    let digest = *blake3::hash(text.as_bytes()).as_bytes();
+                    let mut guard = clip_hash.lock().await;
+                    if *guard != digest {
+                        *guard = digest;
+                        drop(guard);
+                        if clip_tx
+                            .send(WireMessage::Control(ControlMessage::ClipboardUpdate { text }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         // Writer loop with automatic + on-demand Noise key ratcheting
         let mut w = enc_tx;
         let core_w = self.clone();
@@ -1433,12 +1890,16 @@ impl OrbideskCore {
         // Reader loop
         let core_r = self.clone();
         let sid_r = session_id.clone();
+        let peer_r = peer.peer_id.to_string();
+        let rx_auto_clip = auto_clipboard.clone();
+        let rx_clip_hash = last_clipboard_hash.clone();
         let mut r = enc_rx;
         tokio::spawn(async move {
             let mut frames_in_window = 0u32;
             let mut bytes_in_window = 0usize;
             let mut win_start = Instant::now();
             let mut last_rx_epoch = r.key_epoch();
+            let mut incoming_files: HashMap<Uuid, IncomingTransfer> = HashMap::new();
             loop {
                 match r.recv_message().await {
                     Ok(msg) => {
@@ -1505,11 +1966,189 @@ impl OrbideskCore {
                                     let _ = waiter.send(*res);
                                 }
                             }
+                            WireMessage::FileOp(FileOp::ListRes {
+                                request_id,
+                                ok,
+                                error,
+                                entries,
+                                ..
+                            }) => {
+                                if let Some(waiter) = file_list_waiters.lock().await.remove(&request_id) {
+                                    let res = if ok {
+                                        Ok(entries)
+                                    } else {
+                                        Err(error.unwrap_or_else(|| "file listing failed".into()))
+                                    };
+                                    let _ = waiter.send(res);
+                                }
+                            }
+                            WireMessage::FileOp(FileOp::TransferAck {
+                                transfer_id,
+                                ok,
+                                next_offset,
+                                error,
+                            }) => {
+                                let existing_meta = {
+                                    core_r
+                                        .clients
+                                        .read()
+                                        .await
+                                        .get(&sid_r)
+                                        .and_then(|c| {
+                                            c.snapshot
+                                                .file_transfers
+                                                .iter()
+                                                .find(|t| t.transfer_id == transfer_id)
+                                                .cloned()
+                                        })
+                                };
+                                let progress = FileTransferProgress {
+                                    transfer_id,
+                                    file_name: existing_meta
+                                        .as_ref()
+                                        .map(|m| m.file_name.clone())
+                                        .unwrap_or_else(|| "transfer".into()),
+                                    direction: existing_meta
+                                        .as_ref()
+                                        .map(|m| m.direction.clone())
+                                        .unwrap_or_else(|| "upload".into()),
+                                    transferred: next_offset,
+                                    total_size: existing_meta
+                                        .as_ref()
+                                        .map(|m| m.total_size)
+                                        .unwrap_or(next_offset),
+                                    status: if ok { "done".into() } else { "error".into() },
+                                    saved_path: existing_meta.and_then(|m| m.saved_path),
+                                    error,
+                                };
+                                core_r.upsert_file_progress(&sid_r, progress).await;
+                            }
+                            WireMessage::File(chunk) => {
+                                let tid = chunk.transfer_id;
+                                if let std::collections::hash_map::Entry::Vacant(slot) = incoming_files.entry(tid) {
+                                    match IncomingTransfer::open(
+                                        &downloads_dir(),
+                                        tid,
+                                        &chunk.file_name,
+                                        chunk.total_size,
+                                        chunk.sha256_hex.clone(),
+                                    ) {
+                                        Ok(t) => {
+                                            slot.insert(t);
+                                        }
+                                        Err(e) => {
+                                            core_r
+                                                .upsert_file_progress(
+                                                    &sid_r,
+                                                    FileTransferProgress {
+                                                        transfer_id: tid,
+                                                        file_name: chunk.file_name,
+                                                        direction: "download".into(),
+                                                        transferred: 0,
+                                                        total_size: chunk.total_size,
+                                                        status: "error".into(),
+                                                        saved_path: None,
+                                                        error: Some(e.to_string()),
+                                                    },
+                                                )
+                                                .await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if let Some(transfer) = incoming_files.get_mut(&tid) {
+                                    match transfer.write_chunk(chunk.offset, &chunk.data, chunk.eof) {
+                                        Ok(Some(final_path)) => {
+                                            let fname = transfer.file_name.clone();
+                                            let total = transfer.total_size;
+                                            let saved = final_path.to_string_lossy().to_string();
+                                            incoming_files.remove(&tid);
+                                            record_audit("file", "client_download_complete", &peer_r, &saved, "ok", false);
+                                            core_r
+                                                .upsert_file_progress(
+                                                    &sid_r,
+                                                    FileTransferProgress {
+                                                        transfer_id: tid,
+                                                        file_name: fname,
+                                                        direction: "download".into(),
+                                                        transferred: total,
+                                                        total_size: total,
+                                                        status: "done".into(),
+                                                        saved_path: Some(saved),
+                                                        error: None,
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                        Ok(None) => {
+                                            core_r
+                                                .upsert_file_progress(
+                                                    &sid_r,
+                                                    FileTransferProgress {
+                                                        transfer_id: tid,
+                                                        file_name: transfer.file_name.clone(),
+                                                        direction: "download".into(),
+                                                        transferred: transfer.bytes_written,
+                                                        total_size: transfer.total_size,
+                                                        status: "active".into(),
+                                                        saved_path: None,
+                                                        error: None,
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                        Err(e) => {
+                                            let fname = transfer.file_name.clone();
+                                            let written = transfer.bytes_written;
+                                            let total = transfer.total_size;
+                                            transfer.abort();
+                                            incoming_files.remove(&tid);
+                                            core_r
+                                                .upsert_file_progress(
+                                                    &sid_r,
+                                                    FileTransferProgress {
+                                                        transfer_id: tid,
+                                                        file_name: fname,
+                                                        direction: "download".into(),
+                                                        transferred: written,
+                                                        total_size: total,
+                                                        status: "error".into(),
+                                                        saved_path: None,
+                                                        error: Some(e.to_string()),
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
                             WireMessage::Control(ControlMessage::PermissionsUpdated { granted }) => {
                                 if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
                                     c.snapshot.permissions = granted;
                                     let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
                                 }
+                            }
+                            WireMessage::Control(ControlMessage::SetAutoClipboard { enabled }) => {
+                                rx_auto_clip.store(enabled, Ordering::Relaxed);
+                                if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
+                                    c.snapshot.auto_clipboard = enabled;
+                                    let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+                                }
+                            }
+                            WireMessage::Control(ControlMessage::ChatMessage { id, sender, text, ts_ms }) => {
+                                let clean_text: String = text.chars().take(MAX_CHAT_MESSAGE_CHARS).collect();
+                                core_r
+                                    .push_chat_entry(
+                                        &sid_r,
+                                        ChatEntry {
+                                            id,
+                                            sender,
+                                            text: clean_text,
+                                            ts_ms,
+                                            from_self: false,
+                                        },
+                                    )
+                                    .await;
                             }
                             WireMessage::Control(ControlMessage::Pong { ts_ms, .. }) => {
                                 let rtt = (now_ms() as u64).saturating_sub(ts_ms) as f32;
@@ -1518,7 +2157,11 @@ impl OrbideskCore {
                                 }
                             }
                             WireMessage::Control(ControlMessage::ClipboardUpdate { text }) => {
-                                let _ = set_clipboard_text(&text);
+                                if text.len() <= MAX_CLIPBOARD_BYTES {
+                                    let digest = *blake3::hash(text.as_bytes()).as_bytes();
+                                    *rx_clip_hash.lock().await = digest;
+                                    let _ = set_clipboard_text(&text);
+                                }
                             }
                             WireMessage::Control(ControlMessage::Disconnect { reason }) => {
                                 core_r.clients.write().await.remove(&sid_r);
@@ -1541,7 +2184,11 @@ impl OrbideskCore {
                     }
                 }
             }
+            for (_, t) in incoming_files.drain() {
+                t.abort();
+            }
             ping_task.abort();
+            client_clip_task.abort();
         });
 
         let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(snapshot.clone())));
@@ -1714,6 +2361,346 @@ impl OrbideskCore {
         let msg = orbidesk_net::wol::send_wol(mac, broadcast).await?;
         record_audit("wol", "magic_packet", mac, &msg, "ok", false);
         Ok(msg)
+    }
+
+    async fn push_chat_entry(&self, session_id: &str, entry: ChatEntry) {
+        if let Some(c) = self.clients.write().await.get_mut(session_id) {
+            c.snapshot.chat_messages.push(entry.clone());
+            if c.snapshot.chat_messages.len() > MAX_CHAT_HISTORY {
+                let drop_n = c.snapshot.chat_messages.len() - MAX_CHAT_HISTORY;
+                c.snapshot.chat_messages.drain(0..drop_n);
+            }
+            let _ = self.events_tx.send(CoreEvent::ChatMessage {
+                session_id: session_id.to_string(),
+                message: entry,
+            });
+            let _ = self
+                .events_tx
+                .send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+            return;
+        }
+        if let Some(h) = self.hosts.write().await.get_mut(session_id) {
+            h.snapshot.chat_messages.push(entry.clone());
+            if h.snapshot.chat_messages.len() > MAX_CHAT_HISTORY {
+                let drop_n = h.snapshot.chat_messages.len() - MAX_CHAT_HISTORY;
+                h.snapshot.chat_messages.drain(0..drop_n);
+            }
+            let _ = self.events_tx.send(CoreEvent::ChatMessage {
+                session_id: session_id.to_string(),
+                message: entry,
+            });
+            let _ = self
+                .events_tx
+                .send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
+        }
+    }
+
+    async fn upsert_file_progress(&self, session_id: &str, progress: FileTransferProgress) {
+        if let Some(c) = self.clients.write().await.get_mut(session_id) {
+            if let Some(slot) = c
+                .snapshot
+                .file_transfers
+                .iter_mut()
+                .find(|t| t.transfer_id == progress.transfer_id)
+            {
+                *slot = progress.clone();
+            } else {
+                c.snapshot.file_transfers.push(progress.clone());
+                if c.snapshot.file_transfers.len() > MAX_TRANSFER_HISTORY {
+                    let drop_n = c.snapshot.file_transfers.len() - MAX_TRANSFER_HISTORY;
+                    c.snapshot.file_transfers.drain(0..drop_n);
+                }
+            }
+            let _ = self.events_tx.send(CoreEvent::FileProgress {
+                session_id: session_id.to_string(),
+                progress,
+            });
+            let _ = self
+                .events_tx
+                .send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+            return;
+        }
+        if let Some(h) = self.hosts.write().await.get_mut(session_id) {
+            if let Some(slot) = h
+                .snapshot
+                .file_transfers
+                .iter_mut()
+                .find(|t| t.transfer_id == progress.transfer_id)
+            {
+                *slot = progress.clone();
+            } else {
+                h.snapshot.file_transfers.push(progress.clone());
+                if h.snapshot.file_transfers.len() > MAX_TRANSFER_HISTORY {
+                    let drop_n = h.snapshot.file_transfers.len() - MAX_TRANSFER_HISTORY;
+                    h.snapshot.file_transfers.drain(0..drop_n);
+                }
+            }
+            let _ = self.events_tx.send(CoreEvent::FileProgress {
+                session_id: session_id.to_string(),
+                progress,
+            });
+            let _ = self
+                .events_tx
+                .send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
+        }
+    }
+
+    /// Send an end-to-end encrypted chat message over an active client or host session.
+    pub async fn send_chat(&self, session_id: &str, text: String) -> Result<ChatEntry> {
+        let trimmed: String = text.trim().chars().take(MAX_CHAT_MESSAGE_CHARS).collect();
+        if trimmed.is_empty() {
+            return Err(anyhow!("chat message is empty"));
+        }
+        let sender = self.config.read().await.display_name.clone();
+        let id = Uuid::new_v4();
+        let ts_ms = now_ms() as u64;
+        let wire = WireMessage::Control(ControlMessage::ChatMessage {
+            id,
+            sender: sender.clone(),
+            text: trimmed.clone(),
+            ts_ms,
+        });
+        let tx = if let Some(c) = self.clients.read().await.get(session_id) {
+            c.control_tx.clone()
+        } else if let Some(h) = self.hosts.read().await.get(session_id) {
+            h.control_tx.clone()
+        } else {
+            return Err(anyhow!("session not found"));
+        };
+        tx.send(wire).await?;
+        let entry = ChatEntry {
+            id,
+            sender,
+            text: trimmed,
+            ts_ms,
+            from_self: true,
+        };
+        self.push_chat_entry(session_id, entry.clone()).await;
+        Ok(entry)
+    }
+
+    /// Toggle bidirectional automatic clipboard synchronization for a session.
+    pub async fn set_auto_clipboard(&self, session_id: &str, enabled: bool) -> Result<()> {
+        let client_update = {
+            let mut clients = self.clients.write().await;
+            clients.get_mut(session_id).map(|c| {
+                c.auto_clipboard.store(enabled, Ordering::Relaxed);
+                c.snapshot.auto_clipboard = enabled;
+                (c.control_tx.clone(), c.snapshot.clone())
+            })
+        };
+        if let Some((tx, snap)) = client_update {
+            tx.send(WireMessage::Control(ControlMessage::SetAutoClipboard { enabled }))
+                .await?;
+            let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(snap)));
+            return Ok(());
+        }
+        let host_update = {
+            let mut hosts = self.hosts.write().await;
+            hosts.get_mut(session_id).map(|h| {
+                h.auto_clipboard.store(enabled, Ordering::Relaxed);
+                h.snapshot.auto_clipboard = enabled;
+                (h.control_tx.clone(), h.snapshot.clone())
+            })
+        };
+        if let Some((tx, snap)) = host_update {
+            tx.send(WireMessage::Control(ControlMessage::SetAutoClipboard { enabled }))
+                .await?;
+            let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(snap)));
+            return Ok(());
+        }
+        Err(anyhow!("session not found"))
+    }
+
+    /// List files in a sandboxed relative path on the remote host.
+    pub async fn list_remote_files(
+        &self,
+        session_id: &str,
+        rel_path: String,
+    ) -> Result<Vec<FileEntry>> {
+        let (tx, waiters) = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            if !c.snapshot.permissions.file_transfer {
+                return Err(anyhow!("file transfer permission not granted on this session"));
+            }
+            (c.control_tx.clone(), c.file_list_waiters.clone())
+        };
+        let req_id = Uuid::new_v4();
+        let (res_tx, res_rx) = oneshot::channel();
+        waiters.lock().await.insert(req_id, res_tx);
+        tx.send(WireMessage::FileOp(FileOp::ListReq {
+            request_id: req_id,
+            rel_path,
+        }))
+        .await?;
+        let res = tokio::time::timeout(Duration::from_secs(12), res_rx)
+            .await
+            .map_err(|_| anyhow!("remote file listing timed out"))??;
+        res.map_err(|e| anyhow!(e))
+    }
+
+    /// Request a resumable file download from the remote host into `~/Downloads/Orbidesk/`.
+    pub async fn download_remote_file(
+        &self,
+        session_id: &str,
+        rel_path: String,
+        resume_offset: u64,
+    ) -> Result<Uuid> {
+        let tx = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            if !c.snapshot.permissions.file_transfer {
+                return Err(anyhow!("file transfer permission not granted on this session"));
+            }
+            c.control_tx.clone()
+        };
+        let transfer_id = Uuid::new_v4();
+        let display_name = rel_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&rel_path)
+            .to_string();
+        self.upsert_file_progress(
+            session_id,
+            FileTransferProgress {
+                transfer_id,
+                file_name: display_name,
+                direction: "download".into(),
+                transferred: resume_offset,
+                total_size: 0,
+                status: "active".into(),
+                saved_path: None,
+                error: None,
+            },
+        )
+        .await;
+        tx.send(WireMessage::FileOp(FileOp::DownloadReq {
+            transfer_id,
+            rel_path,
+            resume_offset,
+        }))
+        .await?;
+        Ok(transfer_id)
+    }
+
+    /// Upload a file (in 256 KiB BLAKE3-verified chunks) to the remote host's `~/Downloads/Orbidesk/`.
+    pub async fn upload_file_bytes(
+        &self,
+        session_id: &str,
+        file_name: String,
+        bytes: Vec<u8>,
+    ) -> Result<Uuid> {
+        let clean_name = sanitize_file_name(&file_name)?;
+        let (tx, peer_id_str) = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            if !c.snapshot.permissions.file_transfer {
+                return Err(anyhow!("file transfer permission not granted on this session"));
+            }
+            (c.control_tx.clone(), c.snapshot.peer_id.to_string())
+        };
+        let transfer_id = Uuid::new_v4();
+        let total_size = bytes.len() as u64;
+        let hash_hex = blake3_bytes_hex(&bytes);
+
+        self.upsert_file_progress(
+            session_id,
+            FileTransferProgress {
+                transfer_id,
+                file_name: clean_name.clone(),
+                direction: "upload".into(),
+                transferred: 0,
+                total_size,
+                status: "active".into(),
+                saved_path: None,
+                error: None,
+            },
+        )
+        .await;
+        record_audit(
+            "file",
+            "client_upload_start",
+            &peer_id_str,
+            &format!("{clean_name} ({total_size} bytes)"),
+            "ok",
+            false,
+        );
+
+        let core_u = self.clone();
+        let sid_u = session_id.to_string();
+        tokio::spawn(async move {
+            let mut offset = 0usize;
+            if bytes.is_empty() {
+                let _ = tx
+                    .send(WireMessage::File(FileChunk {
+                        transfer_id,
+                        file_name: clean_name.clone(),
+                        total_size: 0,
+                        sha256_hex: hash_hex,
+                        offset: 0,
+                        data: Vec::new(),
+                        eof: true,
+                    }))
+                    .await;
+                return;
+            }
+            while offset < bytes.len() {
+                let end = (offset + FILE_CHUNK_SIZE).min(bytes.len());
+                let eof = end >= bytes.len();
+                let chunk = FileChunk {
+                    transfer_id,
+                    file_name: clean_name.clone(),
+                    total_size,
+                    sha256_hex: hash_hex.clone(),
+                    offset: offset as u64,
+                    data: bytes[offset..end].to_vec(),
+                    eof,
+                };
+                if tx.send(WireMessage::File(chunk)).await.is_err() {
+                    core_u
+                        .upsert_file_progress(
+                            &sid_u,
+                            FileTransferProgress {
+                                transfer_id,
+                                file_name: clean_name,
+                                direction: "upload".into(),
+                                transferred: offset as u64,
+                                total_size,
+                                status: "error".into(),
+                                saved_path: None,
+                                error: Some("session closed during upload".into()),
+                            },
+                        )
+                        .await;
+                    return;
+                }
+                offset = end;
+                core_u
+                    .upsert_file_progress(
+                        &sid_u,
+                        FileTransferProgress {
+                            transfer_id,
+                            file_name: clean_name.clone(),
+                            direction: "upload".into(),
+                            transferred: offset as u64,
+                            total_size,
+                            status: "active".into(),
+                            saved_path: None,
+                            error: None,
+                        },
+                    )
+                    .await;
+            }
+        });
+
+        Ok(transfer_id)
     }
 
     pub async fn disconnect_session(&self, session_id: &str) -> Result<()> {

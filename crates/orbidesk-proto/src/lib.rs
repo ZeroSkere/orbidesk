@@ -327,6 +327,15 @@ pub enum ControlMessage {
     ClipboardUpdate {
         text: String,
     },
+    SetAutoClipboard {
+        enabled: bool,
+    },
+    ChatMessage {
+        id: Uuid,
+        sender: String,
+        text: String,
+        ts_ms: u64,
+    },
     SetAudio {
         enabled: bool,
     },
@@ -470,6 +479,40 @@ pub struct BrowserWireResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileOp {
+    ListReq {
+        request_id: Uuid,
+        rel_path: String,
+    },
+    ListRes {
+        request_id: Uuid,
+        rel_path: String,
+        ok: bool,
+        error: Option<String>,
+        entries: Vec<FileEntry>,
+    },
+    DownloadReq {
+        transfer_id: Uuid,
+        rel_path: String,
+        resume_offset: u64,
+    },
+    TransferAck {
+        transfer_id: Uuid,
+        ok: bool,
+        next_offset: u64,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileChunk {
     pub transfer_id: Uuid,
     pub file_name: String,
@@ -490,6 +533,7 @@ pub enum WireMessage {
     BrowserReq(BrowserWireRequest),
     BrowserRes(Box<BrowserWireResponse>),
     File(FileChunk),
+    FileOp(FileOp),
 }
 
 const WIRE_TAG_JSON: u8 = 0x01;

@@ -1,26 +1,38 @@
-import { useEffect, useRef, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUp,
   Camera,
   Check,
+  ClipboardCheck,
   ClipboardPaste,
+  Download,
+  FileText,
+  Folder,
+  FolderOpen,
   Globe,
   KeyRound,
   Maximize2,
+  MessageSquare,
   Monitor,
   MoreVertical,
   MousePointerClick,
   Power,
   RefreshCw,
+  Send,
   ShieldCheck,
   Sliders,
   Square,
+  Upload,
   Video,
   Volume2,
   VolumeX,
 } from "lucide-react";
 import {
   apiFetch,
+  apiUploadFile,
+  FileEntry,
+  formatBytes,
   formatRelativeTime,
   formatTransport,
   PermissionSet,
@@ -35,6 +47,8 @@ interface SessionViewProps {
   onRefresh: () => Promise<void>;
 }
 
+type SidePanel = "none" | "browser" | "files" | "chat";
+
 export function SessionView({ session, onDisconnect, onRefresh }: SessionViewProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -42,6 +56,8 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const secDialogRef = useRef<HTMLDialogElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const chatEndRef = useRef<HTMLDivElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   // Web Audio playback + WebCodecs H.264 + MediaRecorder refs
@@ -56,7 +72,9 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
   const recordedChunksRef = useRef<Blob[]>([]);
 
   const [fitMode, setFitMode] = useState(true);
-  const [browserOpen, setBrowserOpen] = useState(session.permissions.remote_browser);
+  const [sidePanel, setSidePanel] = useState<SidePanel>(
+    session.permissions.remote_browser ? "browser" : "none",
+  );
   const [quality, setQuality] = useState<SessionSnapshot["codec_mode"]>(session.codec_mode);
   const [maxWidth, setMaxWidth] = useState<number>(1920);
   const [audioMuted, setAudioMuted] = useState(!session.audio_enabled);
@@ -67,6 +85,22 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [pausedByVisibility, setPausedByVisibility] = useState(false);
   const [rekeyBusy, setRekeyBusy] = useState(false);
+
+  // File Transfer Drawer state
+  const [remotePath, setRemotePath] = useState("");
+  const [remoteFiles, setRemoteFiles] = useState<FileEntry[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const [dragOverFiles, setDragOverFiles] = useState(false);
+
+  // E2EE Chat Panel state
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatSeenCount, setChatSeenCount] = useState(session.chat_messages?.length ?? 0);
+
+  const chatMessages = session.chat_messages ?? [];
+  const fileTransfers = session.file_transfers ?? [];
+  const unreadChat = sidePanel === "chat" ? 0 : Math.max(0, chatMessages.length - chatSeenCount);
 
   // Sync mute state with AudioContext GainNode
   useEffect(() => {
@@ -84,6 +118,14 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
     const id = window.setInterval(() => setRecSeconds((s) => s + 1), 1000);
     return () => window.clearInterval(id);
   }, [recording]);
+
+  // Mark chat read & auto-scroll when chat drawer is open
+  useEffect(() => {
+    if (sidePanel === "chat") {
+      setChatSeenCount(chatMessages.length);
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [sidePanel, chatMessages.length]);
 
   // Roving tabindex fallback when native `focusgroup` is absent (Modern Web Guidance)
   useEffect(() => {
@@ -505,6 +547,104 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
     }
   };
 
+  const toggleAutoClipboard = async () => {
+    const next = !session.auto_clipboard;
+    try {
+      await apiFetch(`/api/sessions/${session.id}/auto-clipboard`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      });
+      await onRefresh();
+      setStatusMsg(next ? "Auto clipboard sync enabled" : "Auto clipboard sync disabled");
+    } catch {
+      setStatusMsg("Could not toggle auto clipboard");
+    }
+  };
+
+  const loadRemoteFiles = async (targetPath: string) => {
+    if (session.direction !== "outgoing" || !session.permissions.file_transfer) return;
+    setFilesLoading(true);
+    setFilesError(null);
+    try {
+      const res = await apiFetch<{ path: string; entries: FileEntry[] }>(
+        `/api/sessions/${session.id}/files?path=${encodeURIComponent(targetPath)}`,
+      );
+      setRemotePath(res.path);
+      setRemoteFiles(res.entries);
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFilesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      sidePanel === "files" &&
+      session.direction === "outgoing" &&
+      session.permissions.file_transfer
+    ) {
+      void loadRemoteFiles(remotePath);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sidePanel, session.permissions.file_transfer]);
+
+  const navigateUpRemote = () => {
+    if (!remotePath) return;
+    const parts = remotePath.split("/").filter(Boolean);
+    parts.pop();
+    void loadRemoteFiles(parts.join("/"));
+  };
+
+  const downloadRemoteFile = async (name: string) => {
+    const rel = remotePath ? `${remotePath}/${name}` : name;
+    setFilesError(null);
+    try {
+      await apiFetch(`/api/sessions/${session.id}/files/download`, {
+        method: "POST",
+        body: JSON.stringify({ rel_path: rel, resume_offset: 0 }),
+      });
+      setStatusMsg(`Downloading ${name} to Downloads/Orbidesk`);
+    } catch (err) {
+      setFilesError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUploadFiles = async (list: FileList | null) => {
+    if (!list || list.length === 0) return;
+    setFilesError(null);
+    for (const file of Array.from(list)) {
+      try {
+        await apiUploadFile(session.id, file);
+        setStatusMsg(`Uploading ${file.name}…`);
+      } catch (err) {
+        setFilesError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const sendChatMessage = async (e: FormEvent) => {
+    e.preventDefault();
+    const text = chatDraft.trim();
+    if (!text || chatBusy) return;
+    setChatBusy(true);
+    try {
+      await apiFetch(`/api/sessions/${session.id}/chat`, {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      });
+      setChatDraft("");
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : "Failed to send message");
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
+  const togglePanel = (panel: SidePanel) => {
+    setSidePanel((cur) => (cur === panel ? "none" : panel));
+  };
+
   const runBrowserAction = async (body: Record<string, unknown>) => {
     setBrowserError(null);
     try {
@@ -711,10 +851,26 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
             size="xs"
             variant="ghost"
             aria-label="Send clipboard"
-            title="Sync local clipboard to remote"
+            title="Sync local clipboard to remote once"
+            disabled={!session.permissions.clipboard}
             onClick={() => void syncClipboard()}
           >
             <ClipboardPaste className="w-3.5 h-3.5" />
+          </Button>
+          <Button
+            size="xs"
+            variant={session.auto_clipboard ? "secondary" : "ghost"}
+            aria-pressed={session.auto_clipboard}
+            disabled={!session.permissions.clipboard}
+            title={
+              session.permissions.clipboard
+                ? "Toggle automatic bidirectional clipboard sync (password managers filtered)"
+                : "Clipboard permission not granted by host"
+            }
+            onClick={() => void toggleAutoClipboard()}
+          >
+            <ClipboardCheck className="w-3.5 h-3.5" />
+            Auto
           </Button>
           <Button
             size="xs"
@@ -729,15 +885,40 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
 
         <span role="separator" aria-orientation="vertical" />
 
-        <Button
-          size="xs"
-          variant="secondary"
-          aria-pressed={browserOpen}
-          onClick={() => setBrowserOpen((v) => !v)}
-        >
-          <Globe className="w-3.5 h-3.5" />
-          Orbiter Browser
-        </Button>
+        <div role="group" aria-label="Session drawers" className="flex items-center gap-1">
+          <Button
+            size="xs"
+            variant="secondary"
+            aria-pressed={sidePanel === "files"}
+            onClick={() => togglePanel("files")}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            Files
+          </Button>
+          <Button
+            size="xs"
+            variant="secondary"
+            aria-pressed={sidePanel === "chat"}
+            onClick={() => togglePanel("chat")}
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            Chat
+            {unreadChat > 0 && (
+              <span className="ml-0.5 px-1 rounded-[var(--radius-sm)] bg-[var(--accent)] text-[var(--accent-fg)] text-[10px] font-mono-tech">
+                {unreadChat}
+              </span>
+            )}
+          </Button>
+          <Button
+            size="xs"
+            variant="secondary"
+            aria-pressed={sidePanel === "browser"}
+            onClick={() => togglePanel("browser")}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            Browser
+          </Button>
+        </div>
 
         <div className="ml-auto flex items-center gap-1">
           <button
@@ -789,7 +970,7 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
         {statusMsg}
       </p>
 
-      {/* Main Split: Remote Stage + Optional Orbiter Browser Inspector */}
+      {/* Main Split: Remote Stage + Optional Side Drawer (Files / E2EE Chat / Orbiter Browser) */}
       <div className="flex flex-1 min-h-0">
         <div
           ref={stageRef}
@@ -882,14 +1063,294 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
                 sendInput({ Key: { code: e.code || e.key, pressed: false } });
               }}
               onContextMenu={(e) => e.preventDefault()}
-              className={`bg-[#090b0e] border border-[var(--border-muted)] outline-none ${
+              className={`bg-[var(--bg-canvas)] border border-[var(--border-muted)] outline-none ${
                 fitMode ? "max-w-full max-h-full w-auto h-auto" : "w-auto h-auto"
               }`}
             />
           )}
         </div>
 
-        {browserOpen && (
+        {sidePanel === "files" && (
+          <aside
+            className="w-[340px] shrink-0 bg-[var(--bg-subtle)] border-l border-[var(--border-subtle)] flex flex-col min-h-0"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverFiles(true);
+            }}
+            onDragLeave={() => setDragOverFiles(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOverFiles(false);
+              if (session.direction === "outgoing" && session.permissions.file_transfer) {
+                void handleUploadFiles(e.dataTransfer.files);
+              }
+            }}
+          >
+            <div className="p-3 border-b border-[var(--border-muted)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <span className="text-[12px] font-semibold">File Transfer (E2EE)</span>
+              </div>
+              <Badge tone={session.permissions.file_transfer ? "success" : "error"}>
+                {session.permissions.file_transfer ? "Permitted" : "Denied"}
+              </Badge>
+            </div>
+
+            <div className="p-3 flex-1 overflow-y-auto flex flex-col gap-3">
+              {!session.permissions.file_transfer ? (
+                <div className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                  File transfer is disabled by default. The remote host must explicitly grant{" "}
+                  <span className="font-mono-tech">file_transfer</span> permission.
+                </div>
+              ) : (
+                <>
+                  {session.direction === "outgoing" && (
+                    <>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          disabled={!remotePath || filesLoading}
+                          onClick={navigateUpRemote}
+                          title="Parent folder"
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </Button>
+                        <div className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-muted)] text-[11px] font-mono-tech text-[var(--text-secondary)] truncate">
+                          ~/{remotePath}
+                        </div>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={filesLoading}
+                          onClick={() => void loadRemoteFiles(remotePath)}
+                          title="Refresh folder"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                        </Button>
+                      </div>
+
+                      <div
+                        className={`p-2.5 rounded-[var(--radius-md)] border border-dashed text-center flex items-center justify-between gap-2 ${
+                          dragOverFiles
+                            ? "border-[var(--accent)] bg-[var(--accent-subtle)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]"
+                        }`}
+                      >
+                        <span className="text-[11px] text-[var(--text-secondary)] text-left">
+                          Drop files here or pick to upload (BLAKE3 verified)
+                        </span>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          multiple
+                          className="hidden"
+                          onChange={(e) => {
+                            void handleUploadFiles(e.target.files);
+                            e.target.value = "";
+                          }}
+                        />
+                        <Button
+                          size="xs"
+                          variant="primary"
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <Upload className="w-3 h-3" />
+                          Upload
+                        </Button>
+                      </div>
+
+                      {filesError && (
+                        <div className="text-[11px] text-[var(--status-error)] bg-[var(--status-error-bg)] rounded-[var(--radius-sm)] p-2">
+                          {filesError}
+                        </div>
+                      )}
+
+                      <SectionHeader title="Remote Files" count={remoteFiles.length} />
+                      <div className="flex flex-col gap-1 max-h-[260px] overflow-y-auto">
+                        {filesLoading && (
+                          <div className="text-[11px] text-[var(--text-tertiary)] py-2">
+                            Loading remote directory…
+                          </div>
+                        )}
+                        {!filesLoading && remoteFiles.length === 0 && (
+                          <div className="text-[11px] text-[var(--text-tertiary)] py-2">
+                            Empty directory.
+                          </div>
+                        )}
+                        {remoteFiles.map((entry) => (
+                          <div
+                            key={entry.name}
+                            className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-muted)] text-[11px]"
+                          >
+                            {entry.is_dir ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void loadRemoteFiles(
+                                    remotePath ? `${remotePath}/${entry.name}` : entry.name,
+                                  )
+                                }
+                                className="flex-1 min-w-0 flex items-center gap-1.5 text-left text-[var(--text-primary)] bg-transparent border-0 p-0 cursor-pointer truncate"
+                              >
+                                <Folder className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                                <span className="truncate font-medium">{entry.name}</span>
+                              </button>
+                            ) : (
+                              <div className="flex-1 min-w-0 flex items-center gap-1.5 truncate">
+                                <FileText className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+                                <span className="truncate text-[var(--text-primary)]">
+                                  {entry.name}
+                                </span>
+                                <span className="text-[10px] font-mono-tech text-[var(--text-tertiary)] shrink-0">
+                                  {formatBytes(entry.size)}
+                                </span>
+                              </div>
+                            )}
+                            {!entry.is_dir && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                title={`Download ${entry.name}`}
+                                onClick={() => void downloadRemoteFile(entry.name)}
+                              >
+                                <Download className="w-3 h-3" />
+                              </Button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+
+                  <SectionHeader title="Transfers" count={fileTransfers.length} />
+                  <div className="flex flex-col gap-1.5">
+                    {fileTransfers.length === 0 && (
+                      <div className="text-[11px] text-[var(--text-tertiary)]">
+                        No transfers yet. Files are saved to Downloads/Orbidesk.
+                      </div>
+                    )}
+                    {[...fileTransfers].reverse().map((t) => {
+                      const pct =
+                        t.total_size > 0
+                          ? Math.min(100, Math.round((t.transferred / t.total_size) * 100))
+                          : t.status === "done"
+                            ? 100
+                            : 0;
+                      return (
+                        <div
+                          key={t.transfer_id}
+                          className="p-2 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-muted)] flex flex-col gap-1"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-medium truncate text-[var(--text-primary)]">
+                              {t.file_name}
+                            </span>
+                            <Badge
+                              tone={
+                                t.status === "done"
+                                  ? "success"
+                                  : t.status === "error"
+                                    ? "error"
+                                    : "info"
+                              }
+                            >
+                              {t.direction} {pct}%
+                            </Badge>
+                          </div>
+                          <div className="h-1 w-full rounded bg-[var(--bg-canvas)] overflow-hidden">
+                            <div
+                              className="h-full"
+                              style={{
+                                width: `${pct}%`,
+                                backgroundColor:
+                                  t.status === "error"
+                                    ? "var(--status-error)"
+                                    : t.status === "done"
+                                      ? "var(--status-success)"
+                                      : "var(--accent)",
+                              }}
+                            />
+                          </div>
+                          <div className="text-[10px] font-mono-tech text-[var(--text-tertiary)] truncate">
+                            {t.error
+                              ? t.error
+                              : t.saved_path
+                                ? `Saved: ${t.saved_path}`
+                                : `${formatBytes(t.transferred)} / ${formatBytes(t.total_size)}`}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        )}
+
+        {sidePanel === "chat" && (
+          <aside className="w-[320px] shrink-0 bg-[var(--bg-subtle)] border-l border-[var(--border-subtle)] flex flex-col min-h-0">
+            <div className="p-3 border-b border-[var(--border-muted)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <MessageSquare className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <span className="text-[12px] font-semibold">Session Chat</span>
+              </div>
+              <Badge tone="success">E2EE</Badge>
+            </div>
+
+            <div className="p-3 flex-1 overflow-y-auto flex flex-col gap-2">
+              {chatMessages.length === 0 && (
+                <div className="text-[12px] text-[var(--text-tertiary)] text-center py-6">
+                  Messages are end-to-end encrypted inside the active Noise_XX tunnel and never
+                  stored on the relay.
+                </div>
+              )}
+              {chatMessages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col gap-0.5 max-w-[90%] ${
+                    msg.from_self ? "self-end items-end" : "self-start items-start"
+                  }`}
+                >
+                  <span className="text-[10px] text-[var(--text-tertiary)] px-1">
+                    {msg.from_self ? "You" : msg.sender}
+                  </span>
+                  <div
+                    className={`px-2.5 py-1.5 rounded-[var(--radius-md)] text-[12px] whitespace-pre-wrap break-words ${
+                      msg.from_self
+                        ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                        : "bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-muted)]"
+                    }`}
+                  >
+                    {msg.text}
+                  </div>
+                </div>
+              ))}
+              <div ref={chatEndRef} />
+            </div>
+
+            <form
+              onSubmit={(e) => void sendChatMessage(e)}
+              className="p-2.5 border-t border-[var(--border-muted)] flex items-center gap-1.5"
+            >
+              <input
+                type="text"
+                value={chatDraft}
+                onChange={(e) => setChatDraft(e.target.value)}
+                placeholder="Type an encrypted message…"
+                aria-label="Chat message"
+                maxLength={4096}
+                className="flex-1 min-w-0 h-8 px-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-primary)]"
+              />
+              <Button type="submit" size="xs" variant="primary" disabled={chatBusy || !chatDraft.trim()}>
+                <Send className="w-3.5 h-3.5" />
+              </Button>
+            </form>
+          </aside>
+        )}
+
+        {sidePanel === "browser" && (
           <aside className="w-[320px] shrink-0 bg-[var(--bg-subtle)] border-l border-[var(--border-subtle)] flex flex-col min-h-0">
             <div className="p-3 border-b border-[var(--border-muted)] flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">

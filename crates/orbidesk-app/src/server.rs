@@ -1,6 +1,7 @@
 use anyhow::Result;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State};
 use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -61,6 +62,14 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/sessions/:id/rekey", post(api_rekey))
         .route("/api/sessions/:id/verify-sas", post(api_verify_sas))
         .route("/api/sessions/:id/clipboard", post(api_clipboard))
+        .route("/api/sessions/:id/auto-clipboard", post(api_auto_clipboard))
+        .route("/api/sessions/:id/chat", post(api_chat))
+        .route("/api/sessions/:id/files", get(api_list_files))
+        .route("/api/sessions/:id/files/download", post(api_download_file))
+        .route(
+            "/api/sessions/:id/files/upload",
+            post(api_upload_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/sessions/:id/browser", post(api_remote_browser))
         .route("/api/security/settings", post(api_security_settings))
         .route("/api/security/health", get(api_security_health))
@@ -189,6 +198,19 @@ async fn serve_css() -> Response {
 
 async fn api_status(State(state): State<ServerState>) -> Json<Value> {
     let cfg = state.core.config.read().await.clone();
+    let trimmed_relay = cfg.relay_addr.as_deref().map(str::trim).unwrap_or("");
+    let relay_mode = if trimmed_relay.is_empty() {
+        "disabled"
+    } else if trimmed_relay == DEFAULT_RELAY_URL {
+        "cloud"
+    } else {
+        "custom"
+    };
+    let visible_relay_addr: Option<&str> = if relay_mode == "custom" {
+        Some(trimmed_relay)
+    } else {
+        None
+    };
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "peer_id": state.core.peer_id(),
@@ -200,9 +222,9 @@ async fn api_status(State(state): State<ServerState>) -> Json<Value> {
         "allow_incoming": cfg.allow_incoming,
         "start_on_boot": orbidesk_platform::autostart::is_autostart_enabled(),
         "minimize_to_tray": cfg.minimize_to_tray,
-        "relay_addr": cfg.relay_addr,
+        "relay_mode": relay_mode,
+        "relay_addr": visible_relay_addr,
         "relay_status": state.core.relay_status().await,
-        "default_relay_url": DEFAULT_RELAY_URL,
         "has_relay_token": cfg.relay_token.as_deref().is_some_and(|s| !s.is_empty()),
         "unattended_enabled": cfg.unattended_enabled,
         "unattended_permissions": cfg.unattended_permissions,
@@ -551,6 +573,91 @@ async fn api_clipboard(
 }
 
 #[derive(Deserialize)]
+struct AutoClipboardBody {
+    enabled: bool,
+}
+
+async fn api_auto_clipboard(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<AutoClipboardBody>,
+) -> Response {
+    match state.core.set_auto_clipboard(&id, body.enabled).await {
+        Ok(()) => Json(json!({ "ok": true, "enabled": body.enabled })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatBody {
+    text: String,
+}
+
+async fn api_chat(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<ChatBody>,
+) -> Response {
+    match state.core.send_chat(&id, body.text).await {
+        Ok(entry) => Json(entry).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_list_files(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let rel_path = q.get("path").cloned().unwrap_or_default();
+    match state.core.list_remote_files(&id, rel_path.clone()).await {
+        Ok(entries) => Json(json!({ "path": rel_path, "entries": entries })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DownloadFileBody {
+    rel_path: String,
+    #[serde(default)]
+    resume_offset: u64,
+}
+
+async fn api_download_file(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<DownloadFileBody>,
+) -> Response {
+    match state
+        .core
+        .download_remote_file(&id, body.rel_path, body.resume_offset)
+        .await
+    {
+        Ok(transfer_id) => Json(json!({ "ok": true, "transfer_id": transfer_id })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_upload_file(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let Some(file_name) = q.get("name").cloned().filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "missing ?name= query parameter").into_response();
+    };
+    match state
+        .core
+        .upload_file_bytes(&id, file_name, body.to_vec())
+        .await
+    {
+        Ok(transfer_id) => Json(json!({ "ok": true, "transfer_id": transfer_id })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 struct BrowserCmdBody {
     action: BrowserAction,
     #[serde(default)]
@@ -597,6 +704,8 @@ struct SecuritySettingsBody {
     #[serde(default)]
     minimize_to_tray: Option<bool>,
     #[serde(default)]
+    relay_mode: Option<String>,
+    #[serde(default)]
     relay_addr: Option<Option<String>>,
     #[serde(default)]
     relay_token: Option<Option<String>>,
@@ -626,7 +735,24 @@ async fn api_security_settings(
     if let Some(v) = body.minimize_to_tray {
         cfg.minimize_to_tray = v;
     }
-    if let Some(v) = body.relay_addr {
+    if let Some(mode) = body.relay_mode.as_deref() {
+        match mode {
+            "cloud" => {
+                cfg.relay_addr = Some(DEFAULT_RELAY_URL.to_string());
+                cfg.relay_token = None;
+            }
+            "disabled" => {
+                cfg.relay_addr = None;
+                cfg.relay_token = None;
+            }
+            "custom" => {
+                if let Some(v) = body.relay_addr {
+                    cfg.relay_addr = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                }
+            }
+            _ => {}
+        }
+    } else if let Some(v) = body.relay_addr {
         cfg.relay_addr = v;
     }
     if let Some(v) = body.relay_token {
