@@ -1,0 +1,18 @@
+[package]
+name = "orbidesk-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "100% safe Rust FFI facade (UniFFI-compatible) powering native iOS (SwiftUI/VideoToolbox) and Android (Jetpack Compose/MediaCodec) Orbidesk apps."
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+orbidesk-core = { path = "../orbidesk-core" }
+orbidesk-proto = { path = "../orbidesk-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

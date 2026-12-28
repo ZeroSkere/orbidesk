@@ -8,12 +8,13 @@ members = [
     "crates/orbidesk-media",
     "crates/orbidesk-browser",
     "crates/orbidesk-core",
+    "crates/orbidesk-mobile-ffi",
     "crates/orbidesk-relay",
     "crates/orbidesk-app",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/ZeroSkere/orbidesk"

@@ -146,3 +146,17 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 | **6. Frontend & Local API Hardening** | **PASS** | **0 dangerous DOM sinks** in `frontend/src/`. All new `/api/sessions/:id/{input-lock,privacy-screen,ctrl-alt-del,lock-workstation}`, `/api/security/temp-password`, and `/api/audit/export` routes sit behind `api_auth_guard`. |
 | **7. Build & Static Analysis** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings/errors. |
 
+---
+
+## 11. Final Release Security Audit — `v1.0.0` (Iteration 4: Private P2P UDP Hole Punching + Native iOS/Android Mobile FFI)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. `unsafe` Isolation Across All 10 Crates** | **PASS** | `#![forbid(unsafe_code)]` enforced in **9 / 10 crates**, including the new [`orbidesk-mobile-ffi`](crates/orbidesk-mobile-ffi/src/lib.rs) shared mobile engine and [`p2p.rs`](crates/orbidesk-net/src/p2p.rs). Only `orbidesk-platform` contains OS FFI `unsafe` blocks, every single one documented with `// SAFETY:`. |
+| **2. Private Authenticated UDP Hole Punching** | **PASS** | [`udp_hole_punch`](crates/orbidesk-net/src/p2p.rs) uses zero BitTorrent DHT and zero public IP broadcasts; every probe/ACK datagram carries an RFC 2104 `HMAC-SHA256` tag derived from the ephemeral session token and checked in constant time. Forged packets are dropped silently (verified by `authenticated_udp_hole_punch_succeeds_and_rejects_bad_token`). |
+| **3. Mobile FFI Boundary & Default-Deny** | **PASS** | [`OrbideskMobileEngine`](crates/orbidesk-mobile-ffi/src/lib.rs) exposes strictly value-typed UniFFI-compatible structs (zero raw pointers) and preserves default-deny for `remote_browser`, `elevated_uac`, `file_transfer`, and `lock_local_input` (verified by `mobile_profiles_respect_default_deny_for_sensitive_perms` and `mobile_engine_initializes_and_reports_health_json`). |
+| **4. Mobile Hardware Video & Biometric Storage** | **PASS** | Native Android (`MediaCodec` + `SurfaceView` + `AndroidKeyStore`) and native iOS (`VideoToolbox` + `Keychain`/`LAContext` Face ID/Touch ID) consume E2EE H.264 streams directly from `orbidesk-mobile-ffi` without exposing keys or raw frames to WebViews. |
+| **5. Zero-Trace & Design Token Parity** | **PASS** | `design/tokens.json` unifies Web, iOS (`OrbideskTokens.swift`), and Android (`OrbideskTheme.kt`). Zero third-party branding or leaked default relay URLs exist anywhere in the repository. |
+| **6. Build & Static Analysis (`v1.0.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
+
+

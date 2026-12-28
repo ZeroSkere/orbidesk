@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod lan;
+pub mod p2p;
 pub mod relay_client;
 pub mod transport;
 pub mod wol;

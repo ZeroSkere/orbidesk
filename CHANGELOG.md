@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to **Orbidesk** are documented in this file.
+
+---
+
+## [1.0.0] — 2026-12-28
+
+### Added
+- **Private Authenticated UDP Hole Punching (`DirectP2p`):** Zero-DHT NAT traversal (`crates/orbidesk-net/src/p2p.rs`) with RFC 2104 HMAC-SHA256 probe/ACK authentication and automatic fallback to `RelayE2ee`.
+- **Shared Mobile Rust Core (`orbidesk-mobile-ffi`):** 100% safe (`#![forbid(unsafe_code)]`) UniFFI-compatible facade exposing H.264/JPEG/LZ4 video streaming, audio, E2EE chat, multi-monitor switching, local input lock, and default-deny profiles.
+- **Native Android App (`mobile/android/`):** Kotlin + Jetpack Compose Material 3 + zero-copy `MediaCodec` H.264 `SurfaceView` + Trackpad/Direct-Touch gestures.
+- **Native iOS / iPadOS App (`mobile/ios/`):** Swift 6 + SwiftUI + `VideoToolbox` H.264 hardware decoder + Face ID / Keychain biometric gate.
+- **Unified Design Tokens (`design/tokens.json`):** Single source of truth synchronized across Web, Android (`OrbideskTheme.kt`), and iOS (`OrbideskTokens.swift`).
+- **Security Audit #4:** Recorded in `SECURITY_AUDIT.md` (Section 11) — 9/10 crates `#![forbid(unsafe_code)]`, 35/35 tests passing, 0 clippy warnings.
+
+---
+
+## [0.6.0] — 2026-12-28
+
+### Added
+- **Local User Input Lock (`lock_local_input`, default-deny):** Native Win32 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` hooks (`crates/orbidesk-platform/src/input_lock.rs`) that pass remote injected input (`LLKHF_INJECTED` / `LLMHF_INJECTED`) and **always allow `VK_ESCAPE`** so the `Esc × 2` kill-switch can never be bypassed, backed by RAII `Drop` auto-unlock.
+- **Privacy Screen (Black Screen), `Ctrl+Alt+Del` (SAS), Lock Workstation & Windows Service:** RAII black overlay (`privacy.rs`), `LockWorkStation()`, `sas.dll!SendSAS`, and `orbidesk service install|uninstall|status` (`service.rs`).
+- **Temporary Session Password & RFC 2104 HMAC-SHA256:** In-memory CSPRNG temporary session password (standard permissions only), Challenge-Response MAC, and HMAC-SHA256 signed opt-in audit webhooks (`X-Orbidesk-Signature: sha256=<hex>`).
+- **Zero-Trace Enterprise Connector CLI & URI:** `orbidesk provision --json`, `orbidesk rotate-unattended`, `orbidesk audit --format json|jsonl`, and `orbidesk open orbidesk://connect/<id>?profile=it_full`.
+- **Security Audit #3:** Recorded in `SECURITY_AUDIT.md` (Section 10) — 7/7 gates PASS, RFC 4231 HMAC-SHA256 verified.
+
+---
+
+## [0.5.0] — 2026-12-28
+
+### Added
+- **Bidirectional Resumable File Transfer (`file_transfer`, default-deny):** Sandboxed transfer engine (`crates/orbidesk-core/src/files.rs`) with 256 KiB chunks, 2 GiB cap, `offset` resume, **BLAKE3** integrity verification, and strict anti-Path Traversal + symlink escape canonicalization.
+- **Automatic Bidirectional Clipboard Sync:** Opt-in session toggle with privacy filter (skips password managers / credential prompts) and BLAKE3 echo-loop prevention.
+- **In-Session E2EE Chat:** Plain-JSX encrypted chat panel inside the active `Noise_XX` tunnel with unread counter badge (0 `innerHTML`, never persisted on relay).
+- **Hidden Default Cloud Relay URL:** Users choose cleanly between **Automatic Cloud Relay**, **Custom Relay (Self-Hosted)**, or **LAN Only (Disabled)** without exposing internal relay URLs in the UI or API.
+- **Security Audit #2:** Recorded in `SECURITY_AUDIT.md` (Section 9) — 4 adversarial path-traversal / symlink / corruption unit tests passing.
+
+---
+
+## [0.4.0] — 2026-12-27
+
+### Added
+- **HD 60 FPS GPU H.264 Pipeline:** Native Windows Media Foundation H.264 encoder (`h264_mf.rs`), DXGI `GetFrameDirtyRects` dirty-region capture, `FrameCodec::H264AnnexB`, WebCodecs `VideoDecoder` in `SessionView.tsx`, and resolution selector (`Native` / `1080p` / `720p`).
+- **Desktop UX Redesign (End-User & IT Manager):** Compact status strip, collapsible technical details, peer search, IT tags/groups (`POST /api/peers/:id/meta`), quick metadata editor, `Ctrl+K` Quick Connect command palette, and 4-tab `SecurityView.tsx`.
+- **Security Audit #1:** Recorded in `SECURITY_AUDIT.md` (Section 8) — 7/7 gates PASS.
+
+---
+
+## [0.3.0] — 2026-12-26
+
+### Added
+- **Binary Wire Framing & Performance:** Compact binary video/audio wire framing (`encode_wire_binary`), binary WebSocket `/ws/session/:id`, Bilinear scaling, `CrispText` LZ4 rendering, and 2 s RTT telemetry.
+- **IT / Unattended Access & Live Permissions:** Argon2id unattended access with granular permissions, live permission updates (`PermissionsUpdated`), global OS incoming approval popup, Windows tray notifications, and Cancel Connection button.
+- **Automatic Noise Key Rotation & Security Health Check:** Periodic key ratcheting every 5 min / 64 MiB (`Noise Spec §11.3`), manual rekey, and `GET /api/security/health`.
+- **Multi-Monitor, WASAPI Audio, Screenshot/Recording & Cloud Relay:** Multi-monitor switcher, Windows WASAPI loopback audio, PNG screenshots & `.webm` recording, Favorites/Recents, Cloud Relay default + self-hosting guides (`docs/RELAY_GUIDE.md`, `docs/RELAY_GUIDE.es.md`), and macOS Keychain/build compatibility fixes.

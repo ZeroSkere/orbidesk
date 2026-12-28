@@ -108,6 +108,7 @@ jobs:
     if: always() && needs.build-windows.result == 'success' && needs.build-linux.result == 'success'
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -121,11 +122,29 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
+          VER="${TAG#v}"
+          NOTES_FILE="release-notes.md"
+          awk -v ver="## [$VER]" '
+            index($0, ver) == 1 { found=1; print; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$NOTES_FILE" || true
+
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+            if [ -s "$NOTES_FILE" ]; then
+              gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES_FILE"
+            fi
           else
-            gh release create "$TAG" release-assets/* \
-              --repo "$REPO" \
-              --title "Orbidesk $TAG" \
-              --generate-notes
+            if [ -s "$NOTES_FILE" ]; then
+              gh release create "$TAG" release-assets/* \
+                --repo "$REPO" \
+                --title "Orbidesk $TAG" \
+                --notes-file "$NOTES_FILE"
+            else
+              gh release create "$TAG" release-assets/* \
+                --repo "$REPO" \
+                --title "Orbidesk $TAG" \
+                --generate-notes
+            fi
           fi
