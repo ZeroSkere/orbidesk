@@ -12,7 +12,9 @@ use files::{
     read_file_chunk, safe_resolve_path, sanitize_file_name, IncomingTransfer, FILE_CHUNK_SIZE,
 };
 use orbidesk_browser::{BrowserPolicy, BrowserScope, LocalBrowserBridge};
-use orbidesk_crypto::{IdentityKeypair, PasswordAuth, RateLimiter};
+use orbidesk_crypto::{
+    generate_temp_password, hmac_sha256_hex, IdentityKeypair, PasswordAuth, RateLimiter,
+};
 use orbidesk_media::{AdaptiveController, EncoderConfig, FrameDecoder, FrameEncoder};
 use orbidesk_net::lan::{run_lan_discovery, DiscoveredPeer, LanBeacon, LanRegistry};
 use orbidesk_net::relay_client::{connect_via_relay, join_relay_session, recv_signal, send_signal, RelaySignal};
@@ -23,6 +25,8 @@ use orbidesk_net::ws_relay::{
 use orbidesk_net::{handshake_initiator, handshake_responder, EncryptedReader, EncryptedWriter};
 use orbidesk_platform::audio::{AudioCapturer, NativeAudioCapturer};
 use orbidesk_platform::h264_mf::NativeH264Encoder;
+use orbidesk_platform::input_lock::LocalInputLockGuard;
+use orbidesk_platform::privacy::{lock_workstation, send_ctrl_alt_del, PrivacyScreenGuard};
 use orbidesk_platform::{
     active_window_info, get_clipboard_text, set_clipboard_text, spawn_kill_switch, InputInjector,
     NativeCapturer, NativeInput, ScreenCapturer,
@@ -85,6 +89,8 @@ pub struct SessionSnapshot {
     pub last_rekey_ms: Option<u128>,
     pub audio_enabled: bool,
     pub auto_clipboard: bool,
+    pub local_input_locked: bool,
+    pub privacy_screen: bool,
     pub status: String, // "connecting" | "awaiting_approval" | "connected" | "closed"
     pub permissions: PermissionSet,
     pub monitors: Vec<MonitorInfo>,
@@ -181,6 +187,7 @@ pub struct OrbideskCore {
     host_listening: Arc<AtomicBool>,
     host_port: Arc<RwLock<u16>>,
     relay_status: Arc<RwLock<String>>,
+    temp_password: Arc<RwLock<Option<String>>>,
 }
 
 impl OrbideskCore {
@@ -213,6 +220,7 @@ impl OrbideskCore {
             host_listening: Arc::new(AtomicBool::new(false)),
             host_port: Arc::new(RwLock::new(port)),
             relay_status: Arc::new(RwLock::new(initial_relay_status)),
+            temp_password: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -620,15 +628,82 @@ impl OrbideskCore {
                             let effective_auto = if granted.view_screen { granted } else { policy };
                             auto_granted = Some(effective_auto);
                         } else {
-                            self.rate_limiter.lock().await.record_failure(&peer_id_str);
+                            let temp_match = {
+                                let tp = self.temp_password.read().await;
+                                tp.as_deref().is_some_and(|secret| {
+                                    PasswordAuth::constant_time_eq(
+                                        password.as_bytes(),
+                                        secret.as_bytes(),
+                                    )
+                                })
+                            };
+                            if temp_match {
+                                self.rate_limiter.lock().await.record_success(&peer_id_str);
+                                record_audit(
+                                    "security",
+                                    "temp_password_auth",
+                                    &peer_id_str,
+                                    "Authenticated via temporary session password",
+                                    "ok",
+                                    false,
+                                );
+                                // Standard control permissions (never elevated_uac or remote_browser)
+                                let temp_policy = PermissionSet {
+                                    view_screen: true,
+                                    input_control: true,
+                                    clipboard: true,
+                                    file_transfer: false,
+                                    audio: true,
+                                    remote_browser: false,
+                                    elevated_uac: false,
+                                    lock_local_input: false,
+                                    browser_allowed_domains: Vec::new(),
+                                };
+                                auto_granted = Some(requested_permissions.intersect(&temp_policy));
+                            } else {
+                                self.rate_limiter.lock().await.record_failure(&peer_id_str);
+                                record_audit(
+                                    "security",
+                                    "unattended_auth_fail",
+                                    &peer_id_str,
+                                    "Invalid unattended or temporary password",
+                                    "denied",
+                                    true,
+                                );
+                            }
+                        }
+                    } else {
+                        let temp_match = {
+                            let tp = self.temp_password.read().await;
+                            tp.as_deref().is_some_and(|secret| {
+                                PasswordAuth::constant_time_eq(
+                                    password.as_bytes(),
+                                    secret.as_bytes(),
+                                )
+                            })
+                        };
+                        if temp_match {
+                            self.rate_limiter.lock().await.record_success(&peer_id_str);
                             record_audit(
                                 "security",
-                                "unattended_auth_fail",
+                                "temp_password_auth",
                                 &peer_id_str,
-                                "Invalid unattended password",
-                                "denied",
-                                true,
+                                "Authenticated via temporary session password",
+                                "ok",
+                                false,
                             );
+                            let temp_policy = PermissionSet {
+                                view_screen: true,
+                                input_control: true,
+                                clipboard: true,
+                                file_transfer: false,
+                                audio: true,
+                                remote_browser: false,
+                                elevated_uac: false,
+                                lock_local_input: false,
+                                browser_allowed_domains: Vec::new(),
+                            };
+                            auto_granted = Some(requested_permissions.intersect(&temp_policy));
                         }
                     }
                 }
@@ -757,6 +832,8 @@ impl OrbideskCore {
             last_rekey_ms: None,
             audio_enabled: effective.audio,
             auto_clipboard: false,
+            local_input_locked: false,
+            privacy_screen: false,
             status: "connected".into(),
             permissions: effective,
             monitors: monitors.clone(),
@@ -1031,7 +1108,11 @@ impl OrbideskCore {
 
         let mut injector = NativeInput::new();
         let mut incoming_files: HashMap<Uuid, IncomingTransfer> = HashMap::new();
+        let mut input_lock_guard: Option<LocalInputLockGuard> = None;
+        let mut privacy_guard: Option<PrivacyScreenGuard> = None;
         let close_reason: String;
+
+        self.dispatch_audit_webhook("session_connected", &peer_id_str, &format!("mode={transport_mode}")).await;
 
         loop {
             if ks.is_triggered() {
@@ -1409,6 +1490,81 @@ impl OrbideskCore {
                                     let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
                                 }
                             }
+                            WireMessage::Control(ControlMessage::SetLocalInputLock { enabled }) => {
+                                if !perms.read().await.lock_local_input {
+                                    record_audit(
+                                        "input_lock",
+                                        "denied",
+                                        &peer_id_str,
+                                        "lock_local_input permission not granted",
+                                        "blocked",
+                                        false,
+                                    );
+                                    let _ = out_tx
+                                        .send(WireMessage::Control(ControlMessage::SetLocalInputLock {
+                                            enabled: false,
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                input_lock_guard = if enabled {
+                                    Some(LocalInputLockGuard::acquire())
+                                } else {
+                                    None
+                                };
+                                let action = if enabled { "enabled" } else { "disabled" };
+                                record_audit("input_lock", action, &peer_id_str, "local keyboard & mouse lock", "ok", false);
+                                self.dispatch_audit_webhook("input_lock", &peer_id_str, action).await;
+                                if let Some(h) = self.hosts.write().await.get_mut(&session_id) {
+                                    h.snapshot.local_input_locked = enabled;
+                                    let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
+                                }
+                                let _ = out_tx
+                                    .send(WireMessage::Control(ControlMessage::SetLocalInputLock {
+                                        enabled,
+                                    }))
+                                    .await;
+                            }
+                            WireMessage::Control(ControlMessage::SetPrivacyScreen { enabled }) => {
+                                if !perms.read().await.input_control {
+                                    record_audit("privacy_screen", "denied", &peer_id_str, "input_control required", "blocked", false);
+                                    continue;
+                                }
+                                privacy_guard = if enabled {
+                                    Some(PrivacyScreenGuard::enable())
+                                } else {
+                                    None
+                                };
+                                let action = if enabled { "enabled" } else { "disabled" };
+                                record_audit("privacy_screen", action, &peer_id_str, "host black screen overlay", "ok", false);
+                                if let Some(h) = self.hosts.write().await.get_mut(&session_id) {
+                                    h.snapshot.privacy_screen = enabled;
+                                    let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
+                                }
+                                let _ = out_tx
+                                    .send(WireMessage::Control(ControlMessage::SetPrivacyScreen {
+                                        enabled,
+                                    }))
+                                    .await;
+                            }
+                            WireMessage::Control(ControlMessage::SendSasCtrlAltDel) => {
+                                if !perms.read().await.elevated_uac {
+                                    record_audit("uac", "ctrl_alt_del_denied", &peer_id_str, "elevated_uac required", "blocked", false);
+                                    continue;
+                                }
+                                let res = tokio::task::spawn_blocking(send_ctrl_alt_del).await;
+                                let status = if matches!(res, Ok(Ok(()))) { "ok" } else { "error" };
+                                record_audit("uac", "ctrl_alt_del", &peer_id_str, "Software SAS triggered", status, false);
+                            }
+                            WireMessage::Control(ControlMessage::LockWorkstation) => {
+                                if !perms.read().await.input_control {
+                                    record_audit("security", "lock_workstation_denied", &peer_id_str, "input_control required", "blocked", false);
+                                    continue;
+                                }
+                                let res = tokio::task::spawn_blocking(lock_workstation).await;
+                                let status = if matches!(res, Ok(Ok(()))) { "ok" } else { "error" };
+                                record_audit("security", "lock_workstation", &peer_id_str, "Remote operator locked workstation", status, false);
+                            }
                             WireMessage::Control(ControlMessage::ChatMessage { id, sender, text, ts_ms }) => {
                                 let clean_text: String = text.chars().take(MAX_CHAT_MESSAGE_CHARS).collect();
                                 self.push_chat_entry(
@@ -1460,6 +1616,9 @@ impl OrbideskCore {
             }
         }
 
+        // RAII safety guarantee: always release local input lock & privacy screen on disconnect or Esc x 2.
+        drop(input_lock_guard);
+        drop(privacy_guard);
         for (_, t) in incoming_files.drain() {
             t.abort();
         }
@@ -1470,6 +1629,11 @@ impl OrbideskCore {
         audio_task.abort();
         clip_task.abort();
         writer_task.abort();
+        if self.config.read().await.lock_on_disconnect {
+            let _ = tokio::task::spawn_blocking(lock_workstation).await;
+            record_audit("security", "lock_on_disconnect", &peer_id_str, "Workstation locked on session end", "ok", false);
+        }
+        self.dispatch_audit_webhook("session_closed", &peer_id_str, &close_reason).await;
         self.hosts.write().await.remove(&session_id);
         let _ = self.events_tx.send(CoreEvent::SessionClosed {
             session_id,
@@ -1705,6 +1869,8 @@ impl OrbideskCore {
             last_rekey_ms: None,
             audio_enabled: granted_perms.audio,
             auto_clipboard: false,
+            local_input_locked: false,
+            privacy_screen: false,
             status: "connected".into(),
             permissions: granted_perms,
             monitors,
@@ -2132,6 +2298,18 @@ impl OrbideskCore {
                                 rx_auto_clip.store(enabled, Ordering::Relaxed);
                                 if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
                                     c.snapshot.auto_clipboard = enabled;
+                                    let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+                                }
+                            }
+                            WireMessage::Control(ControlMessage::SetLocalInputLock { enabled }) => {
+                                if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
+                                    c.snapshot.local_input_locked = enabled;
+                                    let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
+                                }
+                            }
+                            WireMessage::Control(ControlMessage::SetPrivacyScreen { enabled }) => {
+                                if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
+                                    c.snapshot.privacy_screen = enabled;
                                     let _ = core_r.events_tx.send(CoreEvent::SessionUpdated(Box::new(c.snapshot.clone())));
                                 }
                             }
@@ -2701,6 +2879,159 @@ impl OrbideskCore {
         });
 
         Ok(transfer_id)
+    }
+
+    /// Return the currently active temporary session password (if generated).
+    pub async fn get_temp_password(&self) -> Option<String> {
+        self.temp_password.read().await.clone()
+    }
+
+    /// Generate or rotate an 8-character CSPRNG temporary session password.
+    pub async fn rotate_temp_password(&self) -> String {
+        let pw = generate_temp_password(8);
+        *self.temp_password.write().await = Some(pw.clone());
+        record_audit(
+            "security",
+            "temp_password_rotated",
+            &self.peer_id().to_string(),
+            "Generated fresh temporary session password",
+            "ok",
+            false,
+        );
+        pw
+    }
+
+    /// Disable and clear the temporary session password.
+    pub async fn clear_temp_password(&self) {
+        *self.temp_password.write().await = None;
+        record_audit(
+            "security",
+            "temp_password_cleared",
+            &self.peer_id().to_string(),
+            "Temporary session password revoked",
+            "ok",
+            false,
+        );
+    }
+
+    /// Dispatch an opt-in HMAC-SHA256 signed JSON audit webhook (zero-trace, fire-and-forget).
+    pub async fn dispatch_audit_webhook(&self, event: &str, peer_id: &str, detail: &str) {
+        let (url_opt, secret_opt, local_peer) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.audit_webhook_url
+                    .clone()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost")),
+                cfg.audit_webhook_secret.clone(),
+                self.peer_id().to_string(),
+            )
+        };
+        let Some(url) = url_opt else {
+            return;
+        };
+        let ts = now_ms();
+        let body = serde_json::json!({
+            "event": event,
+            "host_peer_id": local_peer,
+            "remote_peer_id": peer_id,
+            "detail": detail,
+            "ts_ms": ts,
+        })
+        .to_string();
+        let sig_header = secret_opt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|secret| {
+                let signed_payload = format!("{ts}.{body}");
+                format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), signed_payload.as_bytes()))
+            });
+
+        tokio::spawn(async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(6))
+                .build();
+            let Ok(client) = client else {
+                return;
+            };
+            let mut req = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("X-Orbidesk-Timestamp", ts.to_string())
+                .body(body);
+            if let Some(sig) = sig_header {
+                req = req.header("X-Orbidesk-Signature", sig);
+            }
+            let _ = req.send().await;
+        });
+    }
+
+    /// Request the remote host to lock/unlock physical local keyboard & mouse input.
+    pub async fn set_local_input_lock(&self, session_id: &str, enabled: bool) -> Result<()> {
+        let tx = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            if !c.snapshot.permissions.lock_local_input {
+                return Err(anyhow!("lock_local_input permission not granted by host"));
+            }
+            c.control_tx.clone()
+        };
+        tx.send(WireMessage::Control(ControlMessage::SetLocalInputLock { enabled }))
+            .await?;
+        Ok(())
+    }
+
+    /// Request the remote host to enable/disable Privacy Mode (black screen overlay).
+    pub async fn set_privacy_screen(&self, session_id: &str, enabled: bool) -> Result<()> {
+        let tx = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            if !c.snapshot.permissions.input_control {
+                return Err(anyhow!("input_control permission not granted by host"));
+            }
+            c.control_tx.clone()
+        };
+        tx.send(WireMessage::Control(ControlMessage::SetPrivacyScreen { enabled }))
+            .await?;
+        Ok(())
+    }
+
+    /// Trigger Ctrl+Alt+Del (Software SAS) on a Windows Service host (requires `elevated_uac`).
+    pub async fn send_ctrl_alt_del(&self, session_id: &str) -> Result<()> {
+        let tx = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            if !c.snapshot.permissions.elevated_uac {
+                return Err(anyhow!("elevated_uac permission not granted by host"));
+            }
+            c.control_tx.clone()
+        };
+        tx.send(WireMessage::Control(ControlMessage::SendSasCtrlAltDel))
+            .await?;
+        Ok(())
+    }
+
+    /// Lock the remote workstation immediately (requires `input_control`).
+    pub async fn lock_remote_workstation(&self, session_id: &str) -> Result<()> {
+        let tx = {
+            let clients = self.clients.read().await;
+            let Some(c) = clients.get(session_id) else {
+                return Err(anyhow!("client session not found"));
+            };
+            if !c.snapshot.permissions.input_control {
+                return Err(anyhow!("input_control permission not granted by host"));
+            }
+            c.control_tx.clone()
+        };
+        tx.send(WireMessage::Control(ControlMessage::LockWorkstation))
+            .await?;
+        Ok(())
     }
 
     pub async fn disconnect_session(&self, session_id: &str) -> Result<()> {

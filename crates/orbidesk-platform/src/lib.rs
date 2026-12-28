@@ -6,7 +6,10 @@
 pub mod audio;
 pub mod autostart;
 pub mod h264_mf;
+pub mod input_lock;
 pub mod keystore;
+pub mod privacy;
+pub mod service;
 pub mod tray;
 
 #[cfg(windows)]

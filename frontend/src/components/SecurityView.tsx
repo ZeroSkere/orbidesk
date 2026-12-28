@@ -49,6 +49,9 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
   const [cdpPort, setCdpPort] = useState(status.cdp_port ? String(status.cdp_port) : "");
   const [domains, setDomains] = useState(status.browser_allowed_domains.join(", "));
   const [allowBrowserDefault, setAllowBrowserDefault] = useState(status.allow_browser_by_default);
+  const [lockOnDisconnect, setLockOnDisconnect] = useState(Boolean(status.lock_on_disconnect));
+  const [webhookUrl, setWebhookUrl] = useState(status.audit_webhook_url ?? "");
+  const [webhookSecret, setWebhookSecret] = useState("");
   const [health, setHealth] = useState<SecurityHealthReport | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
@@ -75,6 +78,16 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
     } catch {
       // Ignore clipboard failure
     }
+  };
+
+  const updateTempPassword = async (action: "rotate" | "clear") => {
+    setMsg(null);
+    await apiFetch("/api/security/temp-password", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    await onRefresh();
+    setMsg(action === "rotate" ? "Temporary session password generated." : "Temporary password revoked.");
   };
 
   const applyUnattendedPreset = (preset: "view" | "standard" | "it_full") => {
@@ -133,6 +146,8 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
       relay_addr: relayMode === "custom" ? relay.trim() || null : null,
       cdp_port: cdpPort.trim() ? Number(cdpPort.trim()) : null,
       allow_browser_by_default: allowBrowserDefault,
+      lock_on_disconnect: lockOnDisconnect,
+      audit_webhook_url: webhookUrl.trim() || null,
       browser_allowed_domains: domains
         .split(",")
         .map((d) => d.trim())
@@ -142,11 +157,15 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
     if (relayMode === "custom" && relayToken.trim()) {
       payload.relay_token = relayToken.trim();
     }
+    if (webhookSecret.trim()) {
+      payload.audit_webhook_secret = webhookSecret.trim();
+    }
     await apiFetch("/api/security/settings", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     setRelayToken("");
+    setWebhookSecret("");
     await onRefresh();
     await loadHealth();
     setMsg("Settings saved.");
@@ -326,84 +345,127 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
         )}
 
         {activeTab === "unattended" && (
-          <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[13px] font-medium">
-                <KeyRound className="w-4 h-4 text-[var(--accent)]" />
-                Unattended Access & IT / Server Mode (Argon2id)
+          <div className="flex flex-col gap-4">
+            <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13px] font-medium">
+                  <KeyRound className="w-4 h-4 text-[var(--accent)]" />
+                  Temporary Session Password (Ephemeral)
+                </div>
+                <Badge tone={status.temp_password ? "success" : "neutral"}>
+                  {status.temp_password ? "Active (In-Memory)" : "Inactive"}
+                </Badge>
               </div>
-              <Badge tone={status.unattended_enabled ? "warning" : "neutral"}>
-                {status.unattended_enabled ? "Enabled (No Approval Wait)" : "Disabled"}
-              </Badge>
-            </div>
-            <p className="text-[12px] text-[var(--text-secondary)] m-0">
-              Allow authorized IT technicians or servers to connect immediately using an Argon2id password without waiting for manual approval. Choose exactly which permissions are granted automatically:
-            </p>
-
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Unattended permission presets">
-              <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("view")}>
-                View Only
-              </Button>
-              <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("standard")}>
-                Standard Control
-              </Button>
-              <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("it_full")}>
-                IT / Server Full Access (All Permissions)
-              </Button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-              {(
-                [
-                  { key: "view_screen", label: "View Screen" },
-                  { key: "input_control", label: "Mouse & Keyboard Control" },
-                  { key: "clipboard", label: "Clipboard Sync" },
-                  { key: "audio", label: "Destination Audio (Loopback)" },
-                  { key: "file_transfer", label: "File Transfer" },
-                  { key: "remote_browser", label: "Remote Browser (Orbiter)" },
-                  { key: "elevated_uac", label: "Elevated UAC Prompts" },
-                  { key: "lock_local_input", label: "Lock Local User Input (IT)" },
-                ] as const
-              ).map((item) => (
-                <label
-                  key={item.key}
-                  className="flex items-center justify-between gap-2 text-[12px] py-1.5 px-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] cursor-pointer"
-                >
-                  <span>{item.label}</span>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(unattendedPerms[item.key])}
-                    onChange={(e) =>
-                      setUnattendedPerms((p) => ({ ...p, [item.key]: e.target.checked }))
-                    }
-                  />
-                </label>
-              ))}
-            </div>
-
-            <form onSubmit={saveUnattended} className="flex flex-wrap gap-2 pt-1">
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={
-                  status.unattended_enabled
-                    ? "New password (leave blank to keep current password)"
-                    : "Set unattended password (min 8 chars)"
-                }
-                className="flex-1 min-w-[220px] h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-primary)]"
-              />
-              <Button type="submit" variant="primary" size="sm">
-                {status.unattended_enabled ? "Update IT Access" : "Enable Unattended"}
-              </Button>
-              {status.unattended_enabled && (
-                <Button variant="danger" size="sm" onClick={() => void disableUnattended()}>
-                  Disable
+              <p className="text-[12px] text-[var(--text-secondary)] m-0">
+                Generate a temporary in-memory password for quick ad-hoc support. Grants standard
+                screen &amp; input access only (never UAC, file transfer, or remote browser) and
+                clears automatically when Orbidesk closes.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[13px] tracking-[0.14em] text-[var(--text-primary)] flex items-center min-w-[140px]">
+                  {status.temp_password ?? "••••••••"}
+                </div>
+                <Button size="sm" variant="primary" onClick={() => void updateTempPassword("rotate")}>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {status.temp_password ? "Regenerate" : "Generate"}
                 </Button>
-              )}
-            </form>
-            {msg && <span className="text-[12px] text-[var(--status-success)]">{msg}</span>}
-          </section>
+                {status.temp_password && (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void copyCommand("temp_pw", status.temp_password ?? "")}
+                    >
+                      {copiedCmd === "temp_pw" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedCmd === "temp_pw" ? "Copied" : "Copy"}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => void updateTempPassword("clear")}>
+                      Revoke
+                    </Button>
+                  </>
+                )}
+              </div>
+            </section>
+
+            <section className="bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-[var(--radius-lg)] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13px] font-medium">
+                  <KeyRound className="w-4 h-4 text-[var(--accent)]" />
+                  Unattended Access & IT / Server Mode (Argon2id)
+                </div>
+                <Badge tone={status.unattended_enabled ? "warning" : "neutral"}>
+                  {status.unattended_enabled ? "Enabled (No Approval Wait)" : "Disabled"}
+                </Badge>
+              </div>
+              <p className="text-[12px] text-[var(--text-secondary)] m-0">
+                Allow authorized IT technicians or servers to connect immediately using an Argon2id password without waiting for manual approval. Choose exactly which permissions are granted automatically:
+              </p>
+
+              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Unattended permission presets">
+                <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("view")}>
+                  View Only
+                </Button>
+                <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("standard")}>
+                  Standard Control
+                </Button>
+                <Button size="xs" variant="secondary" onClick={() => applyUnattendedPreset("it_full")}>
+                  IT / Server Full Access (All Permissions)
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { key: "view_screen", label: "View Screen" },
+                    { key: "input_control", label: "Mouse & Keyboard Control" },
+                    { key: "clipboard", label: "Clipboard Sync" },
+                    { key: "audio", label: "Destination Audio (Loopback)" },
+                    { key: "file_transfer", label: "File Transfer" },
+                    { key: "remote_browser", label: "Remote Browser (Orbiter)" },
+                    { key: "elevated_uac", label: "Elevated UAC Prompts" },
+                    { key: "lock_local_input", label: "Lock Local User Input (IT)" },
+                  ] as const
+                ).map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex items-center justify-between gap-2 text-[12px] py-1.5 px-2.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] cursor-pointer"
+                  >
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(unattendedPerms[item.key])}
+                      onChange={(e) =>
+                        setUnattendedPerms((p) => ({ ...p, [item.key]: e.target.checked }))
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+
+              <form onSubmit={saveUnattended} className="flex flex-wrap gap-2 pt-1">
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={
+                    status.unattended_enabled
+                      ? "New password (leave blank to keep current password)"
+                      : "Set unattended password (min 8 chars)"
+                  }
+                  className="flex-1 min-w-[220px] h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-primary)]"
+                />
+                <Button type="submit" variant="primary" size="sm">
+                  {status.unattended_enabled ? "Update IT Access" : "Enable Unattended"}
+                </Button>
+                {status.unattended_enabled && (
+                  <Button variant="danger" size="sm" onClick={() => void disableUnattended()}>
+                    Disable
+                  </Button>
+                )}
+              </form>
+              {msg && <span className="text-[12px] text-[var(--status-success)]">{msg}</span>}
+            </section>
+          </div>
         )}
 
         {activeTab === "relay" && (
@@ -584,6 +646,39 @@ export function SecurityView({ status, onRefresh }: SecurityViewProps) {
                 onChange={(e) => setMinimizeToTray(e.target.checked)}
               />
               Minimize to system tray when closing window
+            </label>
+            <label className="flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={lockOnDisconnect}
+                onChange={(e) => setLockOnDisconnect(e.target.checked)}
+              />
+              Lock local OS workstation automatically when a remote session ends
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              Audit Webhook URL (optional, HTTPS — receives HMAC-SHA256 signed session events)
+              <input
+                type="url"
+                value={webhookUrl}
+                onChange={(e) => setWebhookUrl(e.target.value)}
+                placeholder="https://siem.example.com/webhooks/orbidesk"
+                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              Audit Webhook HMAC-SHA256 Secret (optional, header X-Orbidesk-Signature)
+              <input
+                type="password"
+                value={webhookSecret}
+                onChange={(e) => setWebhookSecret(e.target.value)}
+                placeholder={
+                  status.has_audit_webhook_secret
+                    ? "Configured (leave blank to keep)"
+                    : "Optional shared HMAC secret"
+                }
+                autoComplete="off"
+                className="h-8 px-3 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono-tech text-[12px] text-[var(--text-primary)]"
+              />
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
               Local Loopback CDP Port (optional, 127.0.0.1 only)

@@ -55,6 +55,14 @@ pub struct AppConfig {
     pub saved_peers: Vec<SavedPeer>,
     #[serde(default)]
     pub trusted_peers: TrustedPeersStore,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    /// Optional enterprise audit webhook URL (receives HMAC-SHA256 signed JSON events).
+    #[serde(default)]
+    pub audit_webhook_url: Option<String>,
+    /// Optional shared secret for `X-Orbidesk-Signature: sha256=<hex>` webhook signing.
+    #[serde(default)]
+    pub audit_webhook_secret: Option<String>,
 }
 
 /// Default hosted zero-knowledge WebSocket relay on Cloudflare Workers.
@@ -80,6 +88,9 @@ impl Default for AppConfig {
             browser_allowed_domains: Vec::new(),
             saved_peers: Vec::new(),
             trusted_peers: TrustedPeersStore::default(),
+            lock_on_disconnect: false,
+            audit_webhook_url: None,
+            audit_webhook_secret: None,
         }
     }
 }

@@ -85,6 +85,8 @@ export interface SessionSnapshot {
   last_rekey_ms?: number | null;
   audio_enabled: boolean;
   auto_clipboard: boolean;
+  local_input_locked: boolean;
+  privacy_screen: boolean;
   status: string;
   permissions: PermissionSet;
   monitors: MonitorInfo[];
@@ -175,6 +177,10 @@ export interface AppStatus {
   has_relay_token: boolean;
   unattended_enabled: boolean;
   unattended_permissions: PermissionSet;
+  temp_password?: string | null;
+  lock_on_disconnect: boolean;
+  audit_webhook_url?: string | null;
+  has_audit_webhook_secret: boolean;
   cdp_port: number | null;
   allow_browser_by_default: boolean;
   browser_allowed_domains: string[];

@@ -516,6 +516,76 @@ impl TrustedPeersStore {
     }
 }
 
+/// Compute RFC 2104 HMAC-SHA256 over `data` using `key`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut o_key_pad = [0x5cu8; BLOCK_SIZE];
+    let mut i_key_pad = [0x36u8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        o_key_pad[i] ^= key_block[i];
+        i_key_pad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+
+    key_block.zeroize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&out);
+    result
+}
+
+/// Lowercase hex-encoded RFC 2104 HMAC-SHA256 (for `X-Orbidesk-Signature: sha256=<hex>`).
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    hex::encode(hmac_sha256(key, data))
+}
+
+/// Constant-time verification of a hex-encoded HMAC-SHA256 signature.
+pub fn verify_hmac_sha256_hex(key: &[u8], data: &[u8], expected_hex: &str) -> bool {
+    let actual = hmac_sha256_hex(key, data);
+    PasswordAuth::constant_time_eq(actual.as_bytes(), expected_hex.as_bytes())
+}
+
+/// Generate a human-readable, unambiguous CSPRNG temporary session password.
+pub fn generate_temp_password(len: usize) -> String {
+    use rand::RngCore;
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = vec![0u8; len.max(6)];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes
+        .into_iter()
+        .map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+/// Compute a keyed BLAKE3 challenge-response authentication tag over a 32-byte nonce.
+pub fn compute_challenge_tag(nonce: &[u8; 32], secret: &str) -> String {
+    blake3::keyed_hash(nonce, secret.as_bytes()).to_hex().to_string()
+}
+
+/// Constant-time verification of a challenge-response authentication tag.
+pub fn verify_challenge_tag(nonce: &[u8; 32], secret: &str, tag_hex: &str) -> bool {
+    let expected = compute_challenge_tag(nonce, secret);
+    PasswordAuth::constant_time_eq(expected.as_bytes(), tag_hex.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +701,36 @@ mod tests {
         alice.rekey_outgoing();
         let ct3 = alice.encrypt(b"mismatched epoch").unwrap();
         assert!(bob.decrypt(&ct3).is_err());
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_and_challenge_response_works() {
+        // RFC 4231 Test Case 2
+        let sig = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            sig,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert!(verify_hmac_sha256_hex(
+            b"Jefe",
+            b"what do ya want for nothing?",
+            &sig
+        ));
+        assert!(!verify_hmac_sha256_hex(
+            b"Jefe",
+            b"tampered payload",
+            &sig
+        ));
+
+        // Challenge-Response keyed BLAKE3 tag
+        let nonce = [0x42u8; 32];
+        let tag = compute_challenge_tag(&nonce, "TempPass99");
+        assert!(verify_challenge_tag(&nonce, "TempPass99", &tag));
+        assert!(!verify_challenge_tag(&nonce, "WrongPass", &tag));
+
+        // Temporary password generator length & alphabet
+        let pw = generate_temp_password(10);
+        assert_eq!(pw.len(), 10);
+        assert!(pw.chars().all(|c| c.is_ascii_alphanumeric()));
     }
 }

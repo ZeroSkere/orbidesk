@@ -63,6 +63,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/sessions/:id/verify-sas", post(api_verify_sas))
         .route("/api/sessions/:id/clipboard", post(api_clipboard))
         .route("/api/sessions/:id/auto-clipboard", post(api_auto_clipboard))
+        .route("/api/sessions/:id/input-lock", post(api_input_lock))
+        .route("/api/sessions/:id/privacy-screen", post(api_privacy_screen))
+        .route("/api/sessions/:id/ctrl-alt-del", post(api_ctrl_alt_del))
+        .route("/api/sessions/:id/lock-workstation", post(api_lock_workstation))
         .route("/api/sessions/:id/chat", post(api_chat))
         .route("/api/sessions/:id/files", get(api_list_files))
         .route("/api/sessions/:id/files/download", post(api_download_file))
@@ -73,11 +77,13 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/sessions/:id/browser", post(api_remote_browser))
         .route("/api/security/settings", post(api_security_settings))
         .route("/api/security/health", get(api_security_health))
+        .route("/api/security/temp-password", post(api_temp_password))
         .route(
             "/api/security/unattended",
             post(api_set_unattended).delete(api_disable_unattended),
         )
         .route("/api/audit", get(api_audit))
+        .route("/api/audit/export", get(api_audit_export))
         .layer(middleware::from_fn_with_state(state.clone(), api_auth_guard));
 
     // Local Orbiter Chrome extension bridge (loopback only, compatible with orbiter-harness).
@@ -228,6 +234,10 @@ async fn api_status(State(state): State<ServerState>) -> Json<Value> {
         "has_relay_token": cfg.relay_token.as_deref().is_some_and(|s| !s.is_empty()),
         "unattended_enabled": cfg.unattended_enabled,
         "unattended_permissions": cfg.unattended_permissions,
+        "temp_password": state.core.get_temp_password().await,
+        "lock_on_disconnect": cfg.lock_on_disconnect,
+        "audit_webhook_url": cfg.audit_webhook_url,
+        "has_audit_webhook_secret": cfg.audit_webhook_secret.as_deref().is_some_and(|s| !s.is_empty()),
         "cdp_port": cfg.cdp_port,
         "allow_browser_by_default": cfg.allow_browser_by_default,
         "browser_allowed_domains": cfg.browser_allowed_domains,
@@ -589,6 +599,53 @@ async fn api_auto_clipboard(
 }
 
 #[derive(Deserialize)]
+struct ToggleBody {
+    enabled: bool,
+}
+
+async fn api_input_lock(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    match state.core.set_local_input_lock(&id, body.enabled).await {
+        Ok(()) => Json(json!({ "ok": true, "enabled": body.enabled })).into_response(),
+        Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
+    }
+}
+
+async fn api_privacy_screen(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<ToggleBody>,
+) -> Response {
+    match state.core.set_privacy_screen(&id, body.enabled).await {
+        Ok(()) => Json(json!({ "ok": true, "enabled": body.enabled })).into_response(),
+        Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
+    }
+}
+
+async fn api_ctrl_alt_del(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    match state.core.send_ctrl_alt_del(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
+    }
+}
+
+async fn api_lock_workstation(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+) -> Response {
+    match state.core.lock_remote_workstation(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 struct ChatBody {
     text: String,
 }
@@ -717,6 +774,12 @@ struct SecuritySettingsBody {
     browser_allowed_domains: Option<Vec<String>>,
     #[serde(default)]
     unattended_permissions: Option<PermissionSet>,
+    #[serde(default)]
+    lock_on_disconnect: Option<bool>,
+    #[serde(default)]
+    audit_webhook_url: Option<Option<String>>,
+    #[serde(default)]
+    audit_webhook_secret: Option<Option<String>>,
 }
 
 async fn api_security_settings(
@@ -770,10 +833,41 @@ async fn api_security_settings(
     if let Some(v) = body.unattended_permissions {
         cfg.unattended_permissions = v;
     }
+    if let Some(v) = body.lock_on_disconnect {
+        cfg.lock_on_disconnect = v;
+    }
+    if let Some(v) = body.audit_webhook_url {
+        cfg.audit_webhook_url = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    if let Some(v) = body.audit_webhook_secret {
+        cfg.audit_webhook_secret = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
     if let Err(e) = save_config(&cfg) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct TempPasswordBody {
+    action: String, // "rotate" | "clear"
+}
+
+async fn api_temp_password(
+    State(state): State<ServerState>,
+    Json(body): Json<TempPasswordBody>,
+) -> Response {
+    match body.action.as_str() {
+        "rotate" => {
+            let pw = state.core.rotate_temp_password().await;
+            Json(json!({ "ok": true, "temp_password": pw })).into_response()
+        }
+        "clear" => {
+            state.core.clear_temp_password().await;
+            Json(json!({ "ok": true, "temp_password": null })).into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, "action must be 'rotate' or 'clear'").into_response(),
+    }
 }
 
 async fn api_security_health(State(state): State<ServerState>) -> Json<Value> {
@@ -830,6 +924,22 @@ async fn api_disable_unattended(State(state): State<ServerState>) -> Response {
 
 async fn api_audit() -> Json<Value> {
     Json(json!(read_recent_audit(120)))
+}
+
+async fn api_audit_export() -> Response {
+    let entries = read_recent_audit(500);
+    let body = serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into());
+    (
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"orbidesk-audit.json\"",
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn api_local_browser_heartbeat(

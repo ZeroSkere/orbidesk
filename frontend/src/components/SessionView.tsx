@@ -7,11 +7,13 @@ import {
   ClipboardCheck,
   ClipboardPaste,
   Download,
+  EyeOff,
   FileText,
   Folder,
   FolderOpen,
   Globe,
   KeyRound,
+  Lock,
   Maximize2,
   MessageSquare,
   Monitor,
@@ -20,6 +22,7 @@ import {
   Power,
   RefreshCw,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Square,
@@ -561,6 +564,52 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
     }
   };
 
+  const toggleLocalInputLock = async () => {
+    const next = !session.local_input_locked;
+    try {
+      await apiFetch(`/api/sessions/${session.id}/input-lock`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      });
+      await onRefresh();
+      setStatusMsg(next ? "Remote local input locked" : "Remote local input unlocked");
+    } catch {
+      setStatusMsg("Host has not granted lock_local_input permission");
+    }
+  };
+
+  const togglePrivacyScreen = async () => {
+    const next = !session.privacy_screen;
+    try {
+      await apiFetch(`/api/sessions/${session.id}/privacy-screen`, {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      });
+      await onRefresh();
+      setStatusMsg(next ? "Privacy screen enabled" : "Privacy screen disabled");
+    } catch {
+      setStatusMsg("Could not toggle privacy screen");
+    }
+  };
+
+  const triggerCtrlAltDel = async () => {
+    try {
+      await apiFetch(`/api/sessions/${session.id}/ctrl-alt-del`, { method: "POST" });
+      setStatusMsg("Sent Ctrl+Alt+Del (SAS) to remote host");
+    } catch {
+      setStatusMsg("Ctrl+Alt+Del requires elevated_uac permission and Windows Service");
+    }
+  };
+
+  const triggerLockWorkstation = async () => {
+    try {
+      await apiFetch(`/api/sessions/${session.id}/lock-workstation`, { method: "POST" });
+      setStatusMsg("Locked remote workstation");
+    } catch {
+      setStatusMsg("Could not lock remote workstation");
+    }
+  };
+
   const loadRemoteFiles = async (targetPath: string) => {
     if (session.direction !== "outgoing" || !session.permissions.file_transfer) return;
     setFilesLoading(true);
@@ -872,6 +921,36 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
             <ClipboardCheck className="w-3.5 h-3.5" />
             Auto
           </Button>
+          {session.direction === "outgoing" && (
+            <>
+              <Button
+                size="xs"
+                variant={session.local_input_locked ? "danger" : "ghost"}
+                aria-pressed={session.local_input_locked}
+                disabled={!session.permissions.lock_local_input}
+                title={
+                  session.permissions.lock_local_input
+                    ? "Lock remote physical keyboard & mouse (host Esc x 2 always unlocks)"
+                    : "Host has not granted lock_local_input permission"
+                }
+                onClick={() => void toggleLocalInputLock()}
+              >
+                <Lock className="w-3.5 h-3.5" />
+                {session.local_input_locked ? "Locked" : "Lock Input"}
+              </Button>
+              <Button
+                size="xs"
+                variant={session.privacy_screen ? "secondary" : "ghost"}
+                aria-pressed={session.privacy_screen}
+                disabled={!session.permissions.input_control}
+                title="Toggle host black privacy screen overlay"
+                onClick={() => void togglePrivacyScreen()}
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+                Privacy
+              </Button>
+            </>
+          )}
           <Button
             size="xs"
             variant="ghost"
@@ -946,6 +1025,28 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
               <Sliders className="w-3.5 h-3.5" />
               Release Stuck Keys
             </button>
+            {session.direction === "outgoing" && (
+              <>
+                <button
+                  type="button"
+                  disabled={!session.permissions.elevated_uac}
+                  className="text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-[12px] text-[var(--text-primary)] hover-surface cursor-pointer flex items-center gap-2 disabled:opacity-45"
+                  onClick={() => void triggerCtrlAltDel()}
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                  Send Ctrl+Alt+Del (SAS)
+                </button>
+                <button
+                  type="button"
+                  disabled={!session.permissions.input_control}
+                  className="text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-[12px] text-[var(--text-primary)] hover-surface cursor-pointer flex items-center gap-2 disabled:opacity-45"
+                  onClick={() => void triggerLockWorkstation()}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  Lock Remote Workstation
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-[12px] text-[var(--text-primary)] hover-surface cursor-pointer flex items-center gap-2"
@@ -984,6 +1085,15 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
                 </div>
                 <Badge tone="success">Epoch #{session.key_epoch}</Badge>
               </div>
+              {session.local_input_locked && (
+                <div className="p-2.5 rounded-[var(--radius-sm)] bg-[var(--status-error-bg)] border border-[var(--status-error)] text-[12px] text-[var(--status-error)] flex items-center gap-2">
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>
+                    Local keyboard &amp; mouse locked by remote operator. Press{" "}
+                    <strong className="font-mono-tech">Esc × 2</strong> to unlock &amp; disconnect.
+                  </span>
+                </div>
+              )}
               <p className="text-[12px] text-[var(--text-secondary)] m-0">
                 {session.display_name} ({session.peer_id}) is connected with E2EE. Press{" "}
                 <kbd className="font-mono-tech px-1 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
@@ -1004,6 +1114,7 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
                     { key: "clipboard", label: "Clipboard Sync" },
                     { key: "audio", label: "Destination Audio (Loopback)" },
                     { key: "file_transfer", label: "File Transfer" },
+                    { key: "lock_local_input", label: "Lock Local Input (IT Maintenance)" },
                     { key: "remote_browser", label: "Remote Browser (Orbiter)" },
                     { key: "elevated_uac", label: "Elevated UAC" },
                   ] as const

@@ -19,6 +19,7 @@ orbidesk-media = { path = "../orbidesk-media" }
 orbidesk-net = { path = "../orbidesk-net" }
 orbidesk-platform = { path = "../orbidesk-platform" }
 orbidesk-proto = { path = "../orbidesk-proto" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

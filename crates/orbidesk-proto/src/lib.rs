@@ -339,6 +339,14 @@ pub enum ControlMessage {
     SetAudio {
         enabled: bool,
     },
+    SetLocalInputLock {
+        enabled: bool,
+    },
+    SetPrivacyScreen {
+        enabled: bool,
+    },
+    SendSasCtrlAltDel,
+    LockWorkstation,
     RekeyNotice {
         epoch: u64,
     },
