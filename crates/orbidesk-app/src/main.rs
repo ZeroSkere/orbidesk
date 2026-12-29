@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod desktop;
+mod icon;
 mod mcp;
 mod server;
 

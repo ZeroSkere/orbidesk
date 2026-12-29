@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  Check,
+  Copy,
   FileText,
   Monitor,
   PanelLeftClose,
@@ -22,7 +24,8 @@ import { SessionView } from "./components/SessionView";
 import { SecurityView } from "./components/SecurityView";
 import { AuditView } from "./components/AuditView";
 import { IncomingModal } from "./components/IncomingModal";
-import { StatusDot } from "./components/ui";
+import { OrbideskLogo } from "./components/OrbideskLogo";
+import { Button, StatusDot } from "./components/ui";
 
 type NavTab = "connect" | "session" | "security" | "audit";
 
@@ -66,6 +69,7 @@ function MainApp() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [incoming, setIncoming] = useState<IncomingRequest | null>(null);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("orbidesk.sidebar") === "1");
+  const [copiedId, setCopiedId] = useState(false);
 
   const refreshStatus = useCallback(async () => {
     const data = await apiFetch<AppStatus>("/api/status");
@@ -214,32 +218,60 @@ function MainApp() {
     <div className="h-dvh w-screen overflow-hidden flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Sidebar */}
       <aside
-        style={{ width: collapsed ? 52 : 228 }}
-        className="shrink-0 bg-[var(--bg-subtle)] border-r border-[var(--border-subtle)] flex flex-col justify-between select-none"
+        style={{ width: collapsed ? 54 : 232 }}
+        className="shrink-0 bg-[var(--bg-subtle)] border-r border-[var(--border-subtle)] flex flex-col justify-between select-none transition-[width] duration-150"
       >
         <div className="flex flex-col">
-          <div className="h-11 px-3 border-b border-[var(--border-muted)] flex items-center justify-between">
-            {!collapsed && (
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-2.5 h-2.5 rounded-full bg-[var(--accent)] shrink-0" aria-hidden="true" />
-                <span className="text-[13px] font-semibold tracking-[-0.01em] truncate">Orbidesk</span>
+          <div className="h-12 px-3 border-b border-[var(--border-muted)] flex items-center justify-between gap-2">
+            {!collapsed ? (
+              <div className="flex items-center gap-2.5 min-w-0">
+                <OrbideskLogo size={22} />
+                <div className="flex flex-col min-w-0 leading-tight">
+                  <span className="text-[13px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] truncate">
+                    Orbidesk
+                  </span>
+                  <span className="text-[10px] text-[var(--text-tertiary)] font-mono-tech">
+                    E2EE Remote
+                  </span>
+                </div>
               </div>
+            ) : (
+              <OrbideskLogo size={22} />
             )}
-            <button
-              type="button"
-              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-              title="Toggle sidebar (Ctrl+B)"
-              onClick={() =>
-                setCollapsed((v) => {
-                  localStorage.setItem("orbidesk.sidebar", v ? "0" : "1");
-                  return !v;
-                })
-              }
-              className="w-6 h-6 inline-flex items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover-surface cursor-pointer"
-            >
-              {collapsed ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
-            </button>
+            {!collapsed && (
+              <button
+                type="button"
+                aria-label="Collapse sidebar"
+                title="Toggle sidebar (Ctrl+B)"
+                onClick={() =>
+                  setCollapsed((v) => {
+                    localStorage.setItem("orbidesk.sidebar", v ? "0" : "1");
+                    return !v;
+                  })
+                }
+                className="w-6 h-6 inline-flex items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover-surface cursor-pointer border-0 bg-transparent"
+              >
+                <PanelLeftClose className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
+
+          {collapsed && (
+            <div className="px-2 pt-2 flex justify-center">
+              <button
+                type="button"
+                aria-label="Expand sidebar"
+                title="Expand sidebar (Ctrl+B)"
+                onClick={() => {
+                  localStorage.setItem("orbidesk.sidebar", "0");
+                  setCollapsed(false);
+                }}
+                className="w-8 h-7 inline-flex items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover-surface cursor-pointer border-0 bg-transparent"
+              >
+                <PanelLeftOpen className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <nav aria-label="Main navigation" className="p-2 flex flex-col gap-0.5">
             {navItems.map((item) => {
@@ -248,6 +280,7 @@ function MainApp() {
                 <button
                   key={item.id}
                   type="button"
+                  title={collapsed ? item.label : undefined}
                   aria-current={active ? "page" : undefined}
                   onClick={() => {
                     setTab(item.id);
@@ -265,7 +298,9 @@ function MainApp() {
                     {!collapsed && <span className="truncate">{item.label}</span>}
                   </span>
                   {!collapsed && typeof item.count === "number" && item.count > 0 && (
-                    <span className="text-[11px] font-mono-tech text-[var(--accent)]">{item.count}</span>
+                    <span className="px-1.5 py-0.5 rounded-[var(--radius-sm)] bg-[var(--accent-muted)] text-[10px] font-mono-tech text-[var(--accent)]">
+                      {item.count}
+                    </span>
                   )}
                 </button>
               );
@@ -273,17 +308,35 @@ function MainApp() {
           </nav>
         </div>
 
-        {/* Flat bottom identity status strip */}
+        {/* Flat bottom identity status strip with 1-click Peer ID copy */}
         {!collapsed && status && (
-          <div className="p-3 border-t border-[var(--border-muted)] flex flex-col gap-1">
+          <div className="p-3 border-t border-[var(--border-muted)] flex flex-col gap-1.5">
             <div className="flex items-center justify-between text-[11px]">
               <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                 <StatusDot tone={status.host_listening ? "success" : "warning"} />
-                Ready E2EE
+                {status.relay_status === "connected" ? "Cloud E2EE Ready" : "LAN E2EE Ready"}
               </span>
               <span className="text-[var(--text-tertiary)] font-mono-tech">v{status.version}</span>
             </div>
-            <div className="font-mono-tech text-[12px] text-[var(--text-primary)]">{status.peer_id}</div>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(status.peer_id);
+                setCopiedId(true);
+                window.setTimeout(() => setCopiedId(false), 1500);
+              }}
+              title="Copy your Peer ID"
+              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-muted)] hover-surface ui-transition cursor-pointer text-left"
+            >
+              <span className="font-mono-tech text-[12px] text-[var(--text-primary)] tracking-[0.04em]">
+                {status.peer_id}
+              </span>
+              {copiedId ? (
+                <Check className="w-3.5 h-3.5 text-[var(--status-success)] shrink-0" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+              )}
+            </button>
           </div>
         )}
       </aside>
@@ -291,8 +344,9 @@ function MainApp() {
       {/* Main Content */}
       <main className="flex-1 min-w-0 flex flex-col">
         {!status ? (
-          <div className="flex-1 flex items-center justify-center text-[12px] text-[var(--text-tertiary)]">
-            Connecting to local Orbidesk engine…
+          <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[12px] text-[var(--text-tertiary)]">
+            <OrbideskLogo size={32} />
+            <span>Connecting to local Orbidesk engine…</span>
           </div>
         ) : tab === "connect" ? (
           <ConnectView
@@ -327,8 +381,21 @@ function MainApp() {
               onRefresh={refreshStatus}
             />
           ) : (
-            <div className="flex-1 flex items-center justify-center text-[12px] text-[var(--text-tertiary)]">
-              No active remote sessions. Connect from the Connect view.
+            <div className="flex-1 flex flex-col items-center justify-center gap-3 text-center px-6">
+              <OrbideskLogo size={36} />
+              <div className="flex flex-col gap-1">
+                <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+                  No active remote sessions
+                </div>
+                <p className="text-[12px] text-[var(--text-secondary)] m-0 max-w-xs">
+                  Enter a 9-digit Peer ID or pick a saved workstation from Connect to start an E2EE
+                  session.
+                </p>
+              </div>
+              <Button size="sm" variant="primary" onClick={() => setTab("connect")}>
+                <Wifi className="w-3.5 h-3.5" />
+                Go to Connect
+              </Button>
             </div>
           )
         ) : tab === "security" ? (

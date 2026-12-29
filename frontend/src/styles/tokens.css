@@ -17,6 +17,8 @@
 
   --accent: #6489f5;
   --accent-hover: #7a9bf7;
+  --accent-fg: #ffffff;
+  --accent-subtle: rgba(100, 137, 245, 0.1);
   --accent-muted: rgba(100, 137, 245, 0.14);
   --accent-border: rgba(100, 137, 245, 0.36);
 
@@ -42,6 +44,9 @@
   --font-sans: "Inter", "Geist", "Segoe UI Variable", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Geist Mono", "Cascadia Code", ui-monospace, monospace;
 
+  --scrollbar-thumb: var(--border-strong);
+  --scrollbar-track: transparent;
+
   accent-color: var(--accent);
-  scrollbar-color: var(--border-subtle) transparent;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }

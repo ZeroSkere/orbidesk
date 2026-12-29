@@ -4,6 +4,14 @@ All notable changes to **Orbidesk** are documented in this file.
 
 ---
 
+## [1.0.1] — 2026-12-29
+
+### Added & Improved
+- **Native Taskbar, Window & System Tray Icon:** Added pure-Rust anti-aliased orbital emblem renderer (`crates/orbidesk-app/src/icon.rs`, `#![forbid(unsafe_code)]`) attached to the main window and incoming approval popups via `with_window_icon(...)`, unified with the Windows System Tray cobalt emblem (`#6489F5`).
+- **Desktop UI & Brand Polish:** Added `<OrbideskLogo />` vector emblem in the sidebar header and SVG favicon in `index.html`, 1-click Peer ID copy in the sidebar footer, smooth sidebar collapse transition, refined empty state in Sessions, and Modern Web Guidance CSS theming (`::selection`, `:user-invalid`, high-contrast scrollbars, and focus rings).
+
+---
+
 ## [1.0.0] — 2026-12-28
 
 ### Added

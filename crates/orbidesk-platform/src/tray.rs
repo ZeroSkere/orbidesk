@@ -76,13 +76,13 @@ mod imp {
                 let dist = (dx * dx + dy * dy).sqrt();
                 let idx = ((y * SIZE + x) * 4) as usize;
 
-                // Dark obsidian badge (#0D0F12) + Rust-orange orbital ring (#F97316) + bright core (#E8ECF2)
+                // Dark obsidian badge (#12151A) + Cobalt orbital ring (#6489F5) + bright core (#E8ECF2)
                 let (r, g, b, a) = if dist <= 4.0 {
                     (0xE8, 0xEC, 0xF2, 0xFF)
                 } else if (8.2..=11.8).contains(&dist) {
-                    (0xF9, 0x73, 0x16, 0xFF)
+                    (0x64, 0x89, 0xF5, 0xFF)
                 } else if dist <= 14.5 {
-                    (0x0D, 0x0F, 0x12, 0xFF)
+                    (0x12, 0x15, 0x1A, 0xFF)
                 } else if dist <= 15.5 {
                     (0x29, 0x2F, 0x38, 0xCC)
                 } else {

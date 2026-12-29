@@ -31,6 +31,7 @@ pub fn launch_window(
 
     let main_window = WindowBuilder::new()
         .with_title("Orbidesk — E2EE Remote Desktop")
+        .with_window_icon(crate::icon::orbidesk_window_icon())
         .with_inner_size(LogicalSize::new(1180.0, 740.0))
         .with_min_inner_size(LogicalSize::new(720.0, 500.0))
         .with_visible(!start_hidden)
@@ -108,6 +109,7 @@ pub fn launch_window(
                 let popup_url = format!("{base_url}/?mode=incoming&session_id={session_id}");
                 if let Ok(popup_win) = WindowBuilder::new()
                     .with_title(&title)
+                    .with_window_icon(crate::icon::orbidesk_window_icon())
                     .with_inner_size(LogicalSize::new(440.0, 520.0))
                     .with_resizable(false)
                     .with_always_on_top(true)
