@@ -43,7 +43,7 @@ jobs:
           path: dist/Orbidesk-windows-x64-portable.zip
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +60,7 @@ jobs:
         run: |
           pnpm --dir frontend install --frozen-lockfile
           pnpm --dir frontend run build
-      - name: Build macOS release binaries
+      - name: Build macOS arm64 release binaries
         run: cargo build --release --workspace
       - name: Package macOS arm64 tarball
         run: |
@@ -70,6 +70,35 @@ jobs:
         with:
           name: macos-arm64
           path: dist/Orbidesk-macos-arm64.tar.gz
+
+  build-macos-intel:
+    runs-on: macos-26-intel
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build frontend
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend run build
+      - name: Build macOS x64 release binaries
+        run: cargo build --release --workspace
+      - name: Package macOS x64 tarball
+        run: |
+          mkdir -p dist
+          tar -czf dist/Orbidesk-macos-x64.tar.gz -C target/release orbidesk orbidesk-relay
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x64
+          path: dist/Orbidesk-macos-x64.tar.gz
 
   build-linux:
     runs-on: ubuntu-24.04
@@ -104,7 +133,7 @@ jobs:
           path: dist/Orbidesk-linux-x64.tar.gz
 
   publish-release:
-    needs: [build-windows, build-macos, build-linux]
+    needs: [build-windows, build-macos, build-macos-intel, build-linux]
     if: always() && needs.build-windows.result == 'success' && needs.build-linux.result == 'success'
     runs-on: ubuntu-24.04
     steps:

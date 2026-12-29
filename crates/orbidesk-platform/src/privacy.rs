@@ -114,7 +114,8 @@ pub fn send_ctrl_alt_del() -> Result<()> {
     #[cfg(windows)]
     {
         use windows::core::{s, w};
-        use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
         // SAFETY: Loading system `sas.dll` and resolving `SendSAS(BOOL)` is the official Microsoft
         // API for triggering Secure Attention Sequence from an elevated Windows Service.
