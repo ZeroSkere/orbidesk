@@ -184,6 +184,20 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 | **4. Authenticated Local API & Design Tokens** | **PASS** | `POST /api/sessions/:id/annotation` and `POST /api/sessions/:id/monitor-mode` sit behind `api_auth_guard`. Whiteboard canvas reads `--accent` from CSS tokens with zero hardcoded hex colors. |
 | **5. Build & Static Analysis (`v1.2.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
 
+---
+
+## 14. Incremental Security Audit — `v1.3.0` (Phase 3: Remote IT Terminal, System Monitor, Expiring Temp Passwords & Anti-Zip-Slip)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. `unsafe` Isolation & Zero C Dependencies** | **PASS** | `#![forbid(unsafe_code)]` enforced in **9 / 10 crates** including [`terminal.rs`](crates/orbidesk-core/src/terminal.rs) and [`sysmon.rs`](crates/orbidesk-core/src/sysmon.rs). Pure-Rust `/proc` & OS telemetry with zero CMake/C dependencies. |
+| **2. Default-Deny `remote_terminal` & RAII Cleanup** | **PASS** | `PermissionSet::remote_terminal` defaults to `false` in `default_deny`, `view_only`, `standard_control`, and `control_with_browser`, and is strictly intersected. [`RemoteTerminalSession::spawn`](crates/orbidesk-core/src/terminal.rs) refuses to spawn unless `perms.remote_terminal == true` and sets `kill_on_drop(true)` for deterministic cleanup. Verified by `remote_terminal_rejects_default_deny_permissions`. |
+| **3. Expiring & Single-Use Temporary Passwords** | **PASS** | [`TempPasswordEntry`](crates/orbidesk-core/src/terminal.rs) enforces clamped TTL, `max_uses` consumption, and constant-time comparison (`subtle::ConstantTimeEq`). Verified by `temp_password_enforces_ttl_and_single_use`. |
+| **4. Anti-Zip-Slip & Drag-and-Drop Gating** | **PASS** | [`is_safe_zip_entry_path`](crates/orbidesk-core/src/terminal.rs) rejects `..`, absolute paths, drive letters, and NUL bytes (verified by `zip_slip_validator_blocks_traversal_and_absolute_paths`). Canvas drag-and-drop in `SessionView.tsx` only activates when `session.permissions.file_transfer == true`. |
+| **5. Authenticated Local API Surface** | **PASS** | `GET /api/system/metrics` sits behind `api_auth_guard`. |
+| **6. Build & Static Analysis (`v1.3.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
+
+
 
 
 

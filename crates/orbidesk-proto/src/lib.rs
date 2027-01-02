@@ -131,6 +131,9 @@ pub struct PermissionSet {
     /// Lock local user keyboard/mouse during IT session — MUST default to false.
     #[serde(default)]
     pub lock_local_input: bool,
+    /// Direct remote IT shell/terminal — MUST default to false.
+    #[serde(default)]
+    pub remote_terminal: bool,
     /// Allowed domains when remote_browser is enabled (empty = current tab only or host scope).
     #[serde(default)]
     pub browser_allowed_domains: Vec<String>,
@@ -153,6 +156,7 @@ impl PermissionSet {
             remote_browser: false,
             elevated_uac: false,
             lock_local_input: false,
+            remote_terminal: false,
             browser_allowed_domains: Vec::new(),
         }
     }
@@ -174,6 +178,7 @@ impl PermissionSet {
             remote_browser: false,
             elevated_uac: false,
             lock_local_input: false,
+            remote_terminal: false,
             browser_allowed_domains: Vec::new(),
         }
     }
@@ -188,6 +193,7 @@ impl PermissionSet {
             remote_browser: true,
             elevated_uac: false,
             lock_local_input: false,
+            remote_terminal: false,
             browser_allowed_domains: allowed_domains,
         }
     }
@@ -204,6 +210,7 @@ impl PermissionSet {
             remote_browser: true,
             elevated_uac: true,
             lock_local_input: true,
+            remote_terminal: true,
             browser_allowed_domains: allowed_domains,
         }
     }
@@ -224,6 +231,7 @@ impl PermissionSet {
             remote_browser: self.remote_browser && granted.remote_browser,
             elevated_uac: self.elevated_uac && granted.elevated_uac,
             lock_local_input: self.lock_local_input && granted.lock_local_input,
+            remote_terminal: self.remote_terminal && granted.remote_terminal,
             browser_allowed_domains: domains,
         }
     }
@@ -322,6 +330,31 @@ impl CursorKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TerminalOp {
+    Open { cols: u16, rows: u16 },
+    Input { data: String },
+    Output { data: String },
+    Resize { cols: u16, rows: u16 },
+    Close,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessStat {
+    pub pid: u32,
+    pub name: String,
+    pub mem_mb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemMetrics {
+    pub cpu_pct: f32,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub uptime_secs: u64,
+    pub top_processes: Vec<ProcessStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
         protocol_version: u16,
@@ -395,6 +428,8 @@ pub enum ControlMessage {
         all_monitors: bool,
         monitor_index: u32,
     },
+    Terminal(TerminalOp),
+    SystemMetrics(SystemMetrics),
     Ping {
         seq: u64,
         ts_ms: u64,

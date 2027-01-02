@@ -4,6 +4,8 @@ pub mod config;
 pub mod files;
 pub mod reconnect;
 pub mod safety;
+pub mod sysmon;
+pub mod terminal;
 pub mod updater;
 
 use anyhow::{anyhow, Result};
@@ -661,6 +663,7 @@ impl OrbideskCore {
                                     remote_browser: false,
                                     elevated_uac: false,
                                     lock_local_input: false,
+                                    remote_terminal: false,
                                     browser_allowed_domains: Vec::new(),
                                 };
                                 auto_granted = Some(requested_permissions.intersect(&temp_policy));
@@ -705,6 +708,7 @@ impl OrbideskCore {
                                 remote_browser: false,
                                 elevated_uac: false,
                                 lock_local_input: false,
+                                    remote_terminal: false,
                                 browser_allowed_domains: Vec::new(),
                             };
                             auto_granted = Some(requested_permissions.intersect(&temp_policy));

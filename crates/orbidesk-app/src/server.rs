@@ -87,6 +87,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/audit", get(api_audit))
         .route("/api/audit/export", get(api_audit_export))
         .route("/api/update/check", get(api_update_check))
+        .route("/api/system/metrics", get(api_system_metrics))
         .layer(middleware::from_fn_with_state(state.clone(), api_auth_guard));
 
     // Local Orbiter Chrome extension bridge (loopback only, compatible with orbiter-harness).
@@ -1002,6 +1003,10 @@ async fn api_update_check() -> Response {
         Ok(res) => Json(res).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
     }
+}
+
+async fn api_system_metrics() -> Response {
+    Json(orbidesk_core::sysmon::collect_system_metrics()).into_response()
 }
 
 async fn api_local_browser_heartbeat(

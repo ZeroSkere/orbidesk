@@ -1198,7 +1198,20 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
               </div>
             </div>
           ) : (
-            <div className="relative inline-flex items-center justify-center max-w-full max-h-full">
+            <div
+              className="relative inline-flex items-center justify-center max-w-full max-h-full"
+              onDragOver={(e) => {
+                if (session.direction === "outgoing" && session.permissions.file_transfer) {
+                  e.preventDefault();
+                }
+              }}
+              onDrop={(e) => {
+                if (session.direction === "outgoing" && session.permissions.file_transfer) {
+                  e.preventDefault();
+                  void handleUploadFiles(e.dataTransfer.files);
+                }
+              }}
+            >
               <canvas
                 ref={canvasRef}
                 width={1280}

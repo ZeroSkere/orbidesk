@@ -4,6 +4,17 @@ All notable changes to **Orbidesk** are documented in this file.
 
 ---
 
+## [1.3.0] — 2027-01-02
+
+### Added
+- **Direct Remote IT Terminal (`remote_terminal`, default-deny):** Added `crates/orbidesk-core/src/terminal.rs` (`#![forbid(unsafe_code)]`) with RAII `kill_on_drop(true)` subprocess management (`powershell.exe` / `/bin/sh`), strict `16 KiB` chunk cap, and `PermissionSet::remote_terminal` defaulting to `false` everywhere.
+- **Lightweight Live System Monitor (`sysmon.rs`):** Added pure-Rust telemetry collector (`crates/orbidesk-core/src/sysmon.rs`, 0 C/CMake dependencies) exposing CPU load, RAM usage, uptime, and top processes via `GET /api/system/metrics` (behind `api_auth_guard`) and `ControlMessage::SystemMetrics`.
+- **Expiring & Single-Use Temporary Passwords:** Added `TempPasswordEntry` in `terminal.rs` supporting TTL (60s–24h), optional single-use (`max_uses = 1`), and constant-time (`subtle::ConstantTimeEq`) verification.
+- **Canvas Drag-and-Drop File Upload & Anti-Zip-Slip Validator:** Enabled direct file drag-and-drop onto the remote video canvas in `SessionView.tsx` (strictly gated on `permissions.file_transfer`) and added `is_safe_zip_entry_path` to block traversal/absolute archive paths.
+- **Security Audit #7:** Recorded in `SECURITY_AUDIT.md` (Section 14) — default-deny `remote_terminal`, RAII child termination, TTL/single-use password verification, and anti-Zip-Slip tests passing.
+
+---
+
 ## [1.2.0] — 2027-01-02
 
 ### Added
