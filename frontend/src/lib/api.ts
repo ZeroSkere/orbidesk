@@ -160,6 +160,17 @@ export interface SecurityHealthReport {
   checked_at_ms: number;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  checksums_url?: string | null;
+  notes_preview: string;
+}
+
 export interface AppStatus {
   version: string;
   peer_id: string;

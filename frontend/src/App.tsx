@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  ArrowUpCircle,
   Check,
   Copy,
   FileText,
@@ -17,8 +18,10 @@ import {
   IncomingRequest,
   PermissionSet,
   SessionSnapshot,
+  UpdateCheckResult,
   wsUrl,
 } from "./lib/api";
+import { I18nProvider, useI18n } from "./lib/i18n";
 import { ConnectView } from "./components/ConnectView";
 import { SessionView } from "./components/SessionView";
 import { SecurityView } from "./components/SecurityView";
@@ -55,14 +58,19 @@ export function App() {
   const popupMode = params.get("mode");
   const popupSessionId = params.get("session_id");
 
-  if (popupMode === "incoming" && popupSessionId) {
-    return <StandaloneIncomingPopup sessionId={popupSessionId} />;
-  }
-
-  return <MainApp />;
+  return (
+    <I18nProvider>
+      {popupMode === "incoming" && popupSessionId ? (
+        <StandaloneIncomingPopup sessionId={popupSessionId} />
+      ) : (
+        <MainApp />
+      )}
+    </I18nProvider>
+  );
 }
 
 function MainApp() {
+  const { lang, setLang, t } = useI18n();
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [tab, setTab] = useState<NavTab>("connect");
@@ -70,6 +78,7 @@ function MainApp() {
   const [incoming, setIncoming] = useState<IncomingRequest | null>(null);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("orbidesk.sidebar") === "1");
   const [copiedId, setCopiedId] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
 
   const refreshStatus = useCallback(async () => {
     const data = await apiFetch<AppStatus>("/api/status");
@@ -84,6 +93,11 @@ function MainApp() {
   useEffect(() => {
     void refreshStatus();
     void refreshAudit();
+    void apiFetch<UpdateCheckResult>("/api/update/check")
+      .then((res) => {
+        if (res.update_available) setUpdateInfo(res);
+      })
+      .catch(() => {});
     const timer = window.setInterval(() => {
       void refreshStatus();
     }, 3000);
@@ -203,15 +217,15 @@ function MainApp() {
   const activeSession = status?.sessions.find((s) => s.id === activeSessionId) ?? status?.sessions[0] ?? null;
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; count?: number }[] = [
-    { id: "connect", label: "Connect", icon: <Wifi className="w-4 h-4 shrink-0" /> },
+    { id: "connect", label: t("nav.connect"), icon: <Wifi className="w-4 h-4 shrink-0" /> },
     {
       id: "session",
-      label: "Sessions",
+      label: t("nav.sessions"),
       icon: <Monitor className="w-4 h-4 shrink-0" />,
       count: status?.sessions.length ?? 0,
     },
-    { id: "security", label: "Security", icon: <Shield className="w-4 h-4 shrink-0" /> },
-    { id: "audit", label: "Audit Log", icon: <FileText className="w-4 h-4 shrink-0" /> },
+    { id: "security", label: t("nav.security"), icon: <Shield className="w-4 h-4 shrink-0" /> },
+    { id: "audit", label: t("nav.audit"), icon: <FileText className="w-4 h-4 shrink-0" /> },
   ];
 
   return (
@@ -231,7 +245,7 @@ function MainApp() {
                     Orbidesk
                   </span>
                   <span className="text-[10px] text-[var(--text-tertiary)] font-mono-tech">
-                    E2EE Remote
+                    {t("app.subtitle")}
                   </span>
                 </div>
               </div>
@@ -241,8 +255,8 @@ function MainApp() {
             {!collapsed && (
               <button
                 type="button"
-                aria-label="Collapse sidebar"
-                title="Toggle sidebar (Ctrl+B)"
+                aria-label={t("sidebar.collapse")}
+                title={`${t("sidebar.collapse")} (Ctrl+B)`}
                 onClick={() =>
                   setCollapsed((v) => {
                     localStorage.setItem("orbidesk.sidebar", v ? "0" : "1");
@@ -260,8 +274,8 @@ function MainApp() {
             <div className="px-2 pt-2 flex justify-center">
               <button
                 type="button"
-                aria-label="Expand sidebar"
-                title="Expand sidebar (Ctrl+B)"
+                aria-label={t("sidebar.expand")}
+                title={`${t("sidebar.expand")} (Ctrl+B)`}
                 onClick={() => {
                   localStorage.setItem("orbidesk.sidebar", "0");
                   setCollapsed(false);
@@ -308,15 +322,41 @@ function MainApp() {
           </nav>
         </div>
 
-        {/* Flat bottom identity status strip with 1-click Peer ID copy */}
+        {/* Flat bottom identity status strip + ES/EN toggle + verified update alert */}
         {!collapsed && status && (
-          <div className="p-3 border-t border-[var(--border-muted)] flex flex-col gap-1.5">
+          <div className="p-3 border-t border-[var(--border-muted)] flex flex-col gap-2">
+            {updateInfo?.update_available && (
+              <a
+                href={updateInfo.asset_url ?? updateInfo.release_url}
+                target="_blank"
+                rel="noreferrer"
+                className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-muted)] border border-[var(--accent-border)] text-[11px] text-[var(--accent)] no-underline hover:underline"
+              >
+                <span className="flex items-center gap-1.5 font-medium truncate">
+                  <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" />
+                  {t("sidebar.updateAvailable")}
+                </span>
+                <span className="font-mono-tech shrink-0">v{updateInfo.latest_version}</span>
+              </a>
+            )}
             <div className="flex items-center justify-between text-[11px]">
               <span className="flex items-center gap-1.5 text-[var(--text-secondary)]">
                 <StatusDot tone={status.host_listening ? "success" : "warning"} />
-                {status.relay_status === "connected" ? "Cloud E2EE Ready" : "LAN E2EE Ready"}
+                {status.relay_status === "connected"
+                  ? t("sidebar.cloudReady")
+                  : t("sidebar.lanReady")}
               </span>
-              <span className="text-[var(--text-tertiary)] font-mono-tech">v{status.version}</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setLang(lang === "es" ? "en" : "es")}
+                  title="Switch language (ES / EN)"
+                  className="px-1.5 py-0.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-muted)] text-[10px] font-mono-tech text-[var(--text-secondary)] hover-surface cursor-pointer"
+                >
+                  {lang.toUpperCase()}
+                </button>
+                <span className="text-[var(--text-tertiary)] font-mono-tech">v{status.version}</span>
+              </div>
             </div>
             <button
               type="button"
@@ -325,7 +365,7 @@ function MainApp() {
                 setCopiedId(true);
                 window.setTimeout(() => setCopiedId(false), 1500);
               }}
-              title="Copy your Peer ID"
+              title={t("sidebar.copyPeerId")}
               className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-[var(--radius-sm)] bg-[var(--bg-elevated)] border border-[var(--border-muted)] hover-surface ui-transition cursor-pointer text-left"
             >
               <span className="font-mono-tech text-[12px] text-[var(--text-primary)] tracking-[0.04em]">
@@ -346,7 +386,7 @@ function MainApp() {
         {!status ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[12px] text-[var(--text-tertiary)]">
             <OrbideskLogo size={32} />
-            <span>Connecting to local Orbidesk engine…</span>
+            <span>{t("sidebar.connectingEngine")}</span>
           </div>
         ) : tab === "connect" ? (
           <ConnectView
@@ -385,16 +425,15 @@ function MainApp() {
               <OrbideskLogo size={36} />
               <div className="flex flex-col gap-1">
                 <div className="text-[14px] font-semibold text-[var(--text-primary)]">
-                  No active remote sessions
+                  {t("sessions.emptyTitle")}
                 </div>
                 <p className="text-[12px] text-[var(--text-secondary)] m-0 max-w-xs">
-                  Enter a 9-digit Peer ID or pick a saved workstation from Connect to start an E2EE
-                  session.
+                  {t("sessions.emptyDesc")}
                 </p>
               </div>
               <Button size="sm" variant="primary" onClick={() => setTab("connect")}>
                 <Wifi className="w-3.5 h-3.5" />
-                Go to Connect
+                {t("sessions.goToConnect")}
               </Button>
             </div>
           )

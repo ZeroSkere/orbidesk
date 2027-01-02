@@ -84,6 +84,7 @@ pub fn build_router(state: ServerState) -> Router {
         )
         .route("/api/audit", get(api_audit))
         .route("/api/audit/export", get(api_audit_export))
+        .route("/api/update/check", get(api_update_check))
         .layer(middleware::from_fn_with_state(state.clone(), api_auth_guard));
 
     // Local Orbiter Chrome extension bridge (loopback only, compatible with orbiter-harness).
@@ -940,6 +941,13 @@ async fn api_audit_export() -> Response {
         body,
     )
         .into_response()
+}
+
+async fn api_update_check() -> Response {
+    match orbidesk_core::updater::check_for_updates(env!("CARGO_PKG_VERSION")).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
 }
 
 async fn api_local_browser_heartbeat(

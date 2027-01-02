@@ -4,6 +4,17 @@ All notable changes to **Orbidesk** are documented in this file.
 
 ---
 
+## [1.1.0] — 2027-01-02
+
+### Added
+- **Bilingual UI (Spanish / English):** Added typed i18n dictionary and `I18nProvider` (`frontend/src/lib/i18n.ts`) with automatic OS language detection, persistent preference (`orbidesk.lang`), and a one-click `ES | EN` switcher in the sidebar footer.
+- **SHA-256 Verified Auto-Updater:** Added `crates/orbidesk-core/src/updater.rs` and authenticated `GET /api/update/check` verifying GitHub Releases strictly over HTTPS against trusted origins (`https://github.com/ZeroSkere/orbidesk/...`) and `SHA256SUMS.txt` checksums before alerting the user in the sidebar.
+- **Embedded Native Windows Executable Icon (`orbidesk.ico`):** Multi-resolution (16/32/48/256 px) cobalt orbital emblem compiled into `orbidesk.exe` via `winresource` in `crates/orbidesk-app/build.rs`.
+- **Native Installers (Windows `.exe` + macOS `.dmg`):** Added Inno Setup script (`scripts/orbidesk-setup.iss`) registering the `orbidesk://` deep-link handler, shortcuts, and optional `OrbideskService` task, plus `scripts/package-macos-dmg.sh` for signed `.app` + `.dmg` bundles integrated into `.github/workflows/release.yml`.
+- **Security Audit #5:** Recorded in `SECURITY_AUDIT.md` (Section 12) — zero untrusted update origins, SHA-256 integrity enforcement, and `#![forbid(unsafe_code)]` preserved across 9/10 crates + `build.rs`.
+
+---
+
 ## [1.0.1] — 2026-12-29
 
 ### Added & Improved

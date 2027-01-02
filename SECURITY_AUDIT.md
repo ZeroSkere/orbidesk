@@ -159,4 +159,18 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 | **5. Zero-Trace & Design Token Parity** | **PASS** | `design/tokens.json` unifies Web, iOS (`OrbideskTokens.swift`), and Android (`OrbideskTheme.kt`). Zero third-party branding or leaked default relay URLs exist anywhere in the repository. |
 | **6. Build & Static Analysis (`v1.0.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
 
+---
+
+## 12. Incremental Security Audit — `v1.1.0` (Phase 1: Bilingual UI, SHA-256 Verified Updater & Native `.exe`/`.dmg` Installers)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. `unsafe` Isolation & Build Script Safety** | **PASS** | `#![forbid(unsafe_code)]` enforced in **9 / 10 crates** AND in [`crates/orbidesk-app/build.rs`](crates/orbidesk-app/build.rs). Zero new `unsafe` blocks introduced. |
+| **2. Updater Origin Pinning & SHA-256 Integrity** | **PASS** | [`updater.rs`](crates/orbidesk-core/src/updater.rs) strictly rejects non-HTTPS URLs, untrusted hosts, and malformed `SHA256SUMS.txt` entries via `is_trusted_release_url` and `verify_sha256_against_sums` (verified by 3 unit tests). Never executes downloaded payloads automatically. |
+| **3. Authenticated Local API Surface** | **PASS** | `GET /api/update/check` sits behind `api_auth_guard` (constant-time `X-Orbidesk-Token` + `Sec-Fetch-Site` check). |
+| **4. Installer Least-Privilege & Protocol Handler** | **PASS** | [`scripts/orbidesk-setup.iss`](scripts/orbidesk-setup.iss) defaults to `PrivilegesRequired=lowest` with `installservice` unchecked by default (opt-in) and safely quotes `"%1"` when registering `orbidesk://`. [`scripts/package-macos-dmg.sh`](scripts/package-macos-dmg.sh) applies ad-hoc `codesign` for Apple Silicon compatibility. |
+| **5. Frontend XSS & Design Token Integrity** | **PASS** | [`frontend/src/lib/i18n.ts`](frontend/src/lib/i18n.ts) renders strictly plain React text nodes (0 `innerHTML` / `dangerouslySetInnerHTML`), zero arbitrary hex colors outside `tokens.css`. |
+| **6. Build & Static Analysis (`v1.1.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
+
+
 

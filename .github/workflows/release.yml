@@ -37,10 +37,29 @@ jobs:
       - name: Package Windows portable zip
         shell: pwsh
         run: ./scripts/package-windows.ps1
+      - name: Build Windows Inno Setup installer (.exe)
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $ver = ($env:TAG -replace '^v', '')
+          if (-not $ver) { $ver = "1.1.0" }
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) { $iscc = $defaultPath }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" "scripts\orbidesk-setup.iss"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/Orbidesk-windows-x64-portable.zip
+          path: |
+            dist/Orbidesk-windows-x64-portable.zip
+            dist/Orbidesk-windows-x64-setup.exe
 
   build-macos:
     runs-on: macos-15
@@ -62,14 +81,21 @@ jobs:
           pnpm --dir frontend run build
       - name: Build macOS arm64 release binaries
         run: cargo build --release --workspace
-      - name: Package macOS arm64 tarball
+      - name: Package macOS arm64 tarball and DMG
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          VER="${TAG#v}"
+          [ -z "$VER" ] && VER="1.1.0"
           mkdir -p dist
           tar -czf dist/Orbidesk-macos-arm64.tar.gz -C target/release orbidesk orbidesk-relay
+          bash scripts/package-macos-dmg.sh arm64 "$VER"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
-          path: dist/Orbidesk-macos-arm64.tar.gz
+          path: |
+            dist/Orbidesk-macos-arm64.tar.gz
+            dist/Orbidesk-macos-arm64.dmg
 
   build-macos-intel:
     runs-on: macos-26-intel
@@ -91,14 +117,21 @@ jobs:
           pnpm --dir frontend run build
       - name: Build macOS x64 release binaries
         run: cargo build --release --workspace
-      - name: Package macOS x64 tarball
+      - name: Package macOS x64 tarball and DMG
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          VER="${TAG#v}"
+          [ -z "$VER" ] && VER="1.1.0"
           mkdir -p dist
           tar -czf dist/Orbidesk-macos-x64.tar.gz -C target/release orbidesk orbidesk-relay
+          bash scripts/package-macos-dmg.sh x64 "$VER"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-x64
-          path: dist/Orbidesk-macos-x64.tar.gz
+          path: |
+            dist/Orbidesk-macos-x64.tar.gz
+            dist/Orbidesk-macos-x64.dmg
 
   build-linux:
     runs-on: ubuntu-24.04

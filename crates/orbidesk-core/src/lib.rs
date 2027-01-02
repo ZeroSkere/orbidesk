@@ -3,6 +3,7 @@
 pub mod config;
 pub mod files;
 pub mod safety;
+pub mod updater;
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};

@@ -12,6 +12,7 @@ base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+hex.workspace = true
 lz4_flex.workspace = true
 orbidesk-browser = { path = "../orbidesk-browser" }
 orbidesk-crypto = { path = "../orbidesk-crypto" }
@@ -22,6 +23,7 @@ orbidesk-proto = { path = "../orbidesk-proto" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
