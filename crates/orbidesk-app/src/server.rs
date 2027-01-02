@@ -88,6 +88,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/audit/export", get(api_audit_export))
         .route("/api/update/check", get(api_update_check))
         .route("/api/system/metrics", get(api_system_metrics))
+        .route("/api/security/totp/setup", post(api_totp_setup))
+        .route("/api/security/totp/verify", post(api_totp_verify))
         .layer(middleware::from_fn_with_state(state.clone(), api_auth_guard));
 
     // Local Orbiter Chrome extension bridge (loopback only, compatible with orbiter-harness).
@@ -1007,6 +1009,43 @@ async fn api_update_check() -> Response {
 
 async fn api_system_metrics() -> Response {
     Json(orbidesk_core::sysmon::collect_system_metrics()).into_response()
+}
+
+async fn api_totp_setup(State(state): State<ServerState>) -> Response {
+    let label = state.core.peer_id().to_string();
+    let secret = orbidesk_crypto::totp::generate_totp_secret_base32();
+    let otpauth_uri = orbidesk_crypto::totp::build_otpauth_uri(&label, &secret);
+    Json(json!({
+        "secret_base32": secret,
+        "otpauth_uri": otpauth_uri,
+        "period_secs": orbidesk_crypto::totp::TOTP_PERIOD_SECS,
+        "digits": orbidesk_crypto::totp::TOTP_DIGITS,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct TotpVerifyBody {
+    secret_base32: String,
+    code: String,
+    #[serde(default)]
+    last_accepted_step: Option<u64>,
+}
+
+async fn api_totp_verify(Json(body): Json<TotpVerifyBody>) -> Response {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match orbidesk_crypto::totp::verify_totp_base32(
+        &body.secret_base32,
+        &body.code,
+        unix_secs,
+        body.last_accepted_step,
+    ) {
+        Some(step) => Json(json!({ "valid": true, "step": step })).into_response(),
+        None => (StatusCode::UNAUTHORIZED, Json(json!({ "valid": false }))).into_response(),
+    }
 }
 
 async fn api_local_browser_heartbeat(

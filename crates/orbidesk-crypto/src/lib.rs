@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod totp;
+
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,

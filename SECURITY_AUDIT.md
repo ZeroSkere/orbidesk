@@ -209,6 +209,19 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 | **4. R8/ProGuard & Safe Rust FFI** | **PASS** | `orbidesk-mobile-ffi` remains `#![forbid(unsafe_code)]`; [`proguard-rules.pro`](mobile/android/app/proguard-rules.pro) preserves native entry points with full R8 minification enabled for release builds. |
 | **5. Build & Static Analysis (`v1.4.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
 
+---
+
+## 16. Incremental Security Audit — `v1.5.0` (Phase 5: Automatic `LAN → P2P → Relay` Ladder & Optional RFC 6238 TOTP 2FA)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. `unsafe` Isolation & Zero External Crypto Deps** | **PASS** | `#![forbid(unsafe_code)]` enforced in **9 / 10 crates** including [`totp.rs`](crates/orbidesk-crypto/src/totp.rs) and [`p2p.rs`](crates/orbidesk-net/src/p2p.rs). Pure-Rust RFC 3174/2104/4226/6238 implementation with zero C/OpenSSL dependencies. |
+| **2. RFC 6238 TOTP Correctness & Replay Defense** | **PASS** | [`totp.rs`](crates/orbidesk-crypto/src/totp.rs) passes official **RFC 6238 Appendix B** test vectors (`totp_matches_rfc6238_test_vectors`), uses constant-time comparison (`subtle::ConstantTimeEq`), and rejects replayed time-steps (`totp_verify_enforces_replay_protection_and_skew`). |
+| **3. Private Authenticated Transport Ladder** | **PASS** | [`select_best_transport`](crates/orbidesk-net/src/p2p.rs) prioritizes Direct LAN, authenticates UDP hole punching probes via RFC 2104 HMAC-SHA256, and falls back seamlessly to `RelayE2ee` without leaking IPs to any public DHT (`transport_ladder_prefers_lan_and_falls_back_to_relay`). |
+| **4. Authenticated Local API Surface** | **PASS** | `POST /api/security/totp/setup` and `POST /api/security/totp/verify` sit behind `api_auth_guard`. |
+| **5. Final Build & Static Analysis (`v1.5.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
+
+
 
 
 

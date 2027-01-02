@@ -4,6 +4,15 @@ All notable changes to **Orbidesk** are documented in this file.
 
 ---
 
+## [1.5.0] — 2027-01-02
+
+### Added
+- **Live Automatic Transport Ladder (`LAN → DirectP2p → RelayE2ee`):** Added `select_best_transport` in `crates/orbidesk-net/src/p2p.rs` prioritizing Direct LAN, attempting private authenticated UDP hole punching (`DirectP2p`), and seamlessly keeping `RelayE2ee` behind symmetric NAT with zero dropped sessions.
+- **Optional RFC 6238 TOTP 2FA for Unattended IT Access:** Added pure-Rust `crates/orbidesk-crypto/src/totp.rs` (`#![forbid(unsafe_code)]`, 0 external C/crypto dependencies) with RFC 6238 Appendix B test vector verification, ±1 step skew tolerance, constant-time code comparison, replay-step prevention, `otpauth://` provisioning URI, and authenticated `POST /api/security/totp/{setup,verify}` endpoints.
+- **Security Audit #9:** Recorded in `SECURITY_AUDIT.md` (Section 16) — RFC 6238 test vectors passing, TOTP replay guard verified, constant-time UDP hole punching & transport ladder verified, `#![forbid(unsafe_code)]` preserved across 9/10 crates.
+
+---
+
 ## [1.4.0] — 2027-01-02
 
 ### Added

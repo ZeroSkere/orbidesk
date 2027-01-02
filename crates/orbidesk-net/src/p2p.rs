@@ -118,6 +118,38 @@ pub async fn udp_hole_punch(
     }
 }
 
+/// Outcome of the automatic `LAN -> DirectP2p -> RelayE2ee` transport ladder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedTransport {
+    DirectLan(SocketAddr),
+    DirectP2p(SocketAddr),
+    RelayE2ee,
+}
+
+/// Automatically select the fastest reachable transport in strict priority order:
+/// 1. Direct LAN (`lan_addr`) if the peer is already discovered on the local subnet.
+/// 2. Private Authenticated UDP Hole Punching (`DirectP2p`) if NAT traversal succeeds.
+/// 3. Zero-Knowledge Cloud Relay (`RelayE2ee`) seamlessly when behind symmetric NAT.
+pub async fn select_best_transport(
+    lan_addr: Option<SocketAddr>,
+    peer_candidates: &[P2pCandidate],
+    session_token: &str,
+    p2p_timeout: Duration,
+) -> SelectedTransport {
+    if let Some(addr) = lan_addr {
+        return SelectedTransport::DirectLan(addr);
+    }
+    if !peer_candidates.is_empty() {
+        if let Ok((sock, _)) = bind_p2p_socket().await {
+            if let Ok(peer) = udp_hole_punch(&sock, peer_candidates, session_token, p2p_timeout).await
+            {
+                return SelectedTransport::DirectP2p(peer);
+            }
+        }
+    }
+    SelectedTransport::RelayE2ee
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +184,18 @@ mod tests {
 
         assert_eq!(res_a.unwrap(), addr_b);
         assert_eq!(res_b.unwrap(), addr_a);
+    }
+
+    #[tokio::test]
+    async fn transport_ladder_prefers_lan_and_falls_back_to_relay() {
+        let lan: SocketAddr = "192.168.1.50:41289".parse().unwrap();
+        assert_eq!(
+            select_best_transport(Some(lan), &[], "tok", Duration::from_millis(50)).await,
+            SelectedTransport::DirectLan(lan)
+        );
+        assert_eq!(
+            select_best_transport(None, &[], "tok", Duration::from_millis(50)).await,
+            SelectedTransport::RelayE2ee
+        );
     }
 }
