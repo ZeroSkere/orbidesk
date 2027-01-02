@@ -4,6 +4,17 @@ All notable changes to **Orbidesk** are documented in this file.
 
 ---
 
+## [1.4.0] — 2027-01-02
+
+### Added
+- **Android APK CI Pipeline (`.github/workflows/mobile-android.yml`):** Automated `cargo-ndk` cross-compilation of `liborbidesk_mobile_ffi.so` (`arm64-v8a`, `x86_64`) + Gradle `:app:assembleRelease` APK build with R8/ProGuard shrinking.
+- **Complete Android Gradle Project (`mobile/android/`):** Added `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts`, `proguard-rules.pro`, and hardened `AndroidManifest.xml` (`allowBackup="false"`, `usesCleartextTraffic="false"`).
+- **Android Host Mode (Opt-In):** Added `ScreenShareService.kt` (`FOREGROUND_SERVICE_MEDIA_PROJECTION` with persistent privacy notification) and `OrbideskAccessibilityService.kt` strictly gated on `sessionInputAuthorized`.
+- **Mobile IT Accessory Key Bar (Android & iOS):** Added `Esc`, `Tab`, `Ctrl`, `Alt`, `Win/⌘`, `Ctrl+Alt+Del`, and `F1–F12` quick keys in `SessionScreen.kt` and `SessionView.swift`.
+- **Security Audit #8:** Recorded in `SECURITY_AUDIT.md` (Section 15) — hardened Android manifest, zero-telemetry accessibility service, and R8/ProGuard FFI preservation.
+
+---
+
 ## [1.3.0] — 2027-01-02
 
 ### Added

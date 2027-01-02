@@ -22,11 +22,15 @@ fun SessionScreen(
     onTapClick: () -> Unit,
     onToggleInputLock: () -> Unit,
     onSelectMonitor: (Int) -> Unit,
+    onSendHotkey: (String) -> Unit = {},
     onDisconnect: () -> Unit,
 ) {
     var trackpadMode by remember { mutableStateOf(true) }
     var cursorX by remember { mutableFloatStateOf(0.5f) }
     var cursorY by remember { mutableFloatStateOf(0.5f) }
+    val itKeys = remember {
+        listOf("Esc", "Tab", "Ctrl", "Alt", "Win", "Ctrl+Alt+Del", "F1", "F2", "F4", "F5", "F11", "F12")
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AndroidView(
@@ -99,6 +103,29 @@ fun SessionScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                 ) {
                     Text("End")
+                }
+            }
+        }
+
+        // Bottom accessory IT Key Bar (Esc, Tab, Ctrl, Alt, Win, Ctrl+Alt+Del, F1-F12)
+        Surface(
+            tonalElevation = 4.dp,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 12.dp, start = 12.dp, end = 12.dp),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                itKeys.forEach { key ->
+                    OutlinedButton(
+                        onClick = { onSendHotkey(key) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(key, style = MaterialTheme.typography.labelSmall)
+                    }
                 }
             }
         }

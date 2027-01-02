@@ -197,6 +197,19 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 | **5. Authenticated Local API Surface** | **PASS** | `GET /api/system/metrics` sits behind `api_auth_guard`. |
 | **6. Build & Static Analysis (`v1.3.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
 
+---
+
+## 15. Incremental Security Audit — `v1.4.0` (Phase 4: Android APK CI, Android Host Mode & Mobile IT Key Bar)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. Hardened Android Manifest** | **PASS** | [`AndroidManifest.xml`](mobile/android/app/src/main/AndroidManifest.xml) enforces `android:allowBackup="false"`, `android:fullBackupContent="false"`, `android:usesCleartextTraffic="false"`, and `android:exported="false"` on all services. |
+| **2. Transparent Android Host Privacy** | **PASS** | [`ScreenShareService.kt`](mobile/android/app/src/main/java/dev/orbidesk/host/ScreenShareService.kt) mandates an ongoing foreground notification (`FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`) while screen sharing is active. |
+| **3. Default-Deny Accessibility Injection** | **PASS** | [`OrbideskAccessibilityService.kt`](mobile/android/app/src/main/java/dev/orbidesk/host/OrbideskAccessibilityService.kt) logs zero accessibility events and refuses `injectTap` unless `sessionInputAuthorized == true` (default `false`). |
+| **4. R8/ProGuard & Safe Rust FFI** | **PASS** | `orbidesk-mobile-ffi` remains `#![forbid(unsafe_code)]`; [`proguard-rules.pro`](mobile/android/app/proguard-rules.pro) preserves native entry points with full R8 minification enabled for release builds. |
+| **5. Build & Static Analysis (`v1.4.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
+
+
 
 
 
