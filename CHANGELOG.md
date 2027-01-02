@@ -4,6 +4,18 @@ All notable changes to **Orbidesk** are documented in this file.
 
 ---
 
+## [1.2.0] — 2027-01-02
+
+### Added
+- **Native Remote Cursor Shape (`CursorShape`):** Added Win32 `GetCursorInfo` cursor shape capture (`crates/orbidesk-platform/src/cursor.rs`, isolated `// SAFETY:`) and `CursorKind` protocol message (`Arrow`, `IBeam`, `Pointer`, `ResizeNS`, `ResizeEW`, `Crosshair`, `Wait`) to transmit cursor state without pixel overhead.
+- **Live Ephemeral Whiteboard Annotations (`AnnotationStroke`):** Added opt-in vector annotation `<canvas>` overlay in `SessionView.tsx` with toggle/clear controls, `POST /api/sessions/:id/annotation`, and strict point/color sanitization (`MAX_ANNOTATION_POINTS = 512`).
+- **All-Monitors Overview Mode (`SelectMonitorMode`):** Added multi-monitor "All" overview toggle in `SessionView.tsx` and `POST /api/sessions/:id/monitor-mode`.
+- **Auto-Reconnect After Remote Reboot (`reconnect.rs`):** Added exponential backoff reconnect planner (`2s → 5s → 10s` up to 3 min) with mandatory TOFU peer ID & public-key pinning verification and instant cancellation.
+- **Multi-OS GPU H.264 Backend Detection:** Added `active_h264_backend_name()` in `orbidesk-platform` supporting Media Foundation (Windows), VideoToolbox (macOS), and VA-API (Linux) with clean fallback.
+- **Security Audit #6:** Recorded in `SECURITY_AUDIT.md` (Section 13) — `MAX_ANNOTATION_POINTS` memory cap, TOFU identity pinning on auto-reconnect, and `// SAFETY:` on `GetCursorInfo`.
+
+---
+
 ## [1.1.0] — 2027-01-02
 
 ### Added

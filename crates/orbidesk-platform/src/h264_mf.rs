@@ -8,6 +8,31 @@
 /// Hard upper bound for a single encoded H.264 Annex-B access unit (4 MiB).
 pub const MAX_H264_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Detect the preferred native GPU H.264 encoder backend available on the current OS
+/// (Media Foundation on Windows, VideoToolbox on macOS, VA-API on Linux, or software fallback).
+pub fn active_h264_backend_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "media-foundation-h264"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "videotoolbox-h264"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new("/dev/dri/renderD128").exists() {
+            "vaapi-h264"
+        } else {
+            "software-fallback"
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        "software-fallback"
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EncodedH264Frame {
     pub width: u32,

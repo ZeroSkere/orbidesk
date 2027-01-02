@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod files;
+pub mod reconnect;
 pub mod safety;
 pub mod updater;
 
@@ -149,6 +150,8 @@ pub enum CoreEvent {
     AudioReady { session_id: String, packet: AudioFramePacket },
     ChatMessage { session_id: String, message: ChatEntry },
     FileProgress { session_id: String, progress: FileTransferProgress },
+    CursorShape { session_id: String, kind: orbidesk_proto::CursorKind, visible: bool },
+    AnnotationStroke { session_id: String, stroke_id: Uuid, color: String, points: Vec<(f32, f32)>, clear: bool },
     KillSwitchTriggered,
 }
 
@@ -1477,6 +1480,25 @@ impl OrbideskCore {
                                     let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
                                 }
                             }
+                            WireMessage::Control(ControlMessage::SelectMonitorMode { all_monitors, monitor_index }) => {
+                                let target_idx = if all_monitors { u32::MAX } else { monitor_index };
+                                *selected_monitor.write().await = target_idx;
+                                force_keyframe_flag.store(true, Ordering::SeqCst);
+                                if let Some(h) = self.hosts.write().await.get_mut(&session_id) {
+                                    h.snapshot.selected_monitor = target_idx;
+                                    let _ = self.events_tx.send(CoreEvent::SessionUpdated(Box::new(h.snapshot.clone())));
+                                }
+                            }
+                            WireMessage::Control(ControlMessage::AnnotationStroke { stroke_id, color, points, clear }) => {
+                                let (safe_color, safe_points) = reconnect::sanitize_annotation_stroke(&color, &points);
+                                let _ = self.events_tx.send(CoreEvent::AnnotationStroke {
+                                    session_id: session_id.clone(),
+                                    stroke_id,
+                                    color: safe_color,
+                                    points: safe_points,
+                                    clear,
+                                });
+                            }
                             WireMessage::Control(ControlMessage::SetAudio { enabled }) => {
                                 audio_enabled_flag.store(enabled, Ordering::Relaxed);
                                 if let Some(h) = self.hosts.write().await.get_mut(&session_id) {
@@ -2329,6 +2351,23 @@ impl OrbideskCore {
                                     )
                                     .await;
                             }
+                            WireMessage::Control(ControlMessage::CursorShape { kind, visible }) => {
+                                let _ = core_r.events_tx.send(CoreEvent::CursorShape {
+                                    session_id: sid_r.clone(),
+                                    kind,
+                                    visible,
+                                });
+                            }
+                            WireMessage::Control(ControlMessage::AnnotationStroke { stroke_id, color, points, clear }) => {
+                                let (safe_color, safe_points) = reconnect::sanitize_annotation_stroke(&color, &points);
+                                let _ = core_r.events_tx.send(CoreEvent::AnnotationStroke {
+                                    session_id: sid_r.clone(),
+                                    stroke_id,
+                                    color: safe_color,
+                                    points: safe_points,
+                                    clear,
+                                });
+                            }
                             WireMessage::Control(ControlMessage::Pong { ts_ms, .. }) => {
                                 let rtt = (now_ms() as u64).saturating_sub(ts_ms) as f32;
                                 if let Some(c) = core_r.clients.write().await.get_mut(&sid_r) {
@@ -2656,6 +2695,55 @@ impl OrbideskCore {
         };
         self.push_chat_entry(session_id, entry.clone()).await;
         Ok(entry)
+    }
+
+    /// Send a sanitized ephemeral whiteboard annotation stroke (or clear command) over an active session.
+    pub async fn send_annotation(
+        &self,
+        session_id: &str,
+        color: String,
+        points: Vec<(f32, f32)>,
+        clear: bool,
+    ) -> Result<Uuid> {
+        let (safe_color, safe_points) = reconnect::sanitize_annotation_stroke(&color, &points);
+        let stroke_id = Uuid::new_v4();
+        let wire = WireMessage::Control(ControlMessage::AnnotationStroke {
+            stroke_id,
+            color: safe_color,
+            points: safe_points,
+            clear,
+        });
+        let tx = if let Some(c) = self.clients.read().await.get(session_id) {
+            c.control_tx.clone()
+        } else if let Some(h) = self.hosts.read().await.get(session_id) {
+            h.control_tx.clone()
+        } else {
+            return Err(anyhow!("session not found"));
+        };
+        tx.send(wire).await?;
+        Ok(stroke_id)
+    }
+
+    /// Switch a client session between a single monitor or All-Monitors overview mode.
+    pub async fn select_monitor_mode(
+        &self,
+        session_id: &str,
+        all_monitors: bool,
+        monitor_index: u32,
+    ) -> Result<()> {
+        let tx = self
+            .clients
+            .read()
+            .await
+            .get(session_id)
+            .map(|c| c.control_tx.clone())
+            .ok_or_else(|| anyhow!("client session not found"))?;
+        tx.send(WireMessage::Control(ControlMessage::SelectMonitorMode {
+            all_monitors,
+            monitor_index,
+        }))
+        .await?;
+        Ok(())
     }
 
     /// Toggle bidirectional automatic clipboard synchronization for a session.

@@ -172,5 +172,18 @@ Exposing a public `*.workers.dev` relay **does NOT expose your screen, passwords
 | **5. Frontend XSS & Design Token Integrity** | **PASS** | [`frontend/src/lib/i18n.ts`](frontend/src/lib/i18n.ts) renders strictly plain React text nodes (0 `innerHTML` / `dangerouslySetInnerHTML`), zero arbitrary hex colors outside `tokens.css`. |
 | **6. Build & Static Analysis (`v1.1.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
 
+---
+
+## 13. Incremental Security Audit — `v1.2.0` (Phase 2: Native Cursor, Whiteboard Annotations, All-Monitors & TOFU Reconnect)
+
+| Audit Gate | Status | Evidence / Controls Verified |
+| :--- | :--- | :--- |
+| **1. `unsafe` Isolation (`GetCursorInfo`)** | **PASS** | `#![forbid(unsafe_code)]` enforced in **9 / 10 crates** including [`reconnect.rs`](crates/orbidesk-core/src/reconnect.rs). Win32 `GetCursorInfo` / `LoadCursorW` calls are isolated strictly in [`cursor.rs`](crates/orbidesk-platform/src/cursor.rs) with explicit `// SAFETY:` invariants. |
+| **2. Whiteboard Memory & Input Bounds** | **PASS** | [`sanitize_annotation_stroke`](crates/orbidesk-core/src/reconnect.rs) enforces `MAX_ANNOTATION_POINTS = 512`, strips non-finite coordinates, clamps to `[0.0, 1.0]`, and allowlists color tokens (`accent`, `danger`, `warning`, `success`). Verified by `annotation_sanitization_caps_points_and_colors`. |
+| **3. Mandatory TOFU Pinning on Reconnect** | **PASS** | [`ReconnectPlan::verify_reconnected_identity`](crates/orbidesk-core/src/reconnect.rs) aborts automatic reconnection on any peer ID or Ed25519 public-key mismatch (preventing MITM host swap during reboot). Verified by `reconnect_enforces_strict_tofu_identity_pinning`. |
+| **4. Authenticated Local API & Design Tokens** | **PASS** | `POST /api/sessions/:id/annotation` and `POST /api/sessions/:id/monitor-mode` sit behind `api_auth_guard`. Whiteboard canvas reads `--accent` from CSS tokens with zero hardcoded hex colors. |
+| **5. Build & Static Analysis (`v1.2.0`)** | **PASS** | `pnpm --dir frontend run build`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace` all passed with 0 warnings and 0 errors. |
+
+
 
 

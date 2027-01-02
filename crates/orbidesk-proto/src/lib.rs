@@ -290,6 +290,37 @@ pub enum AuthProof {
     TrustedKey { signature_b64: String },
 }
 
+/// Hard upper bound on points per ephemeral whiteboard annotation stroke.
+pub const MAX_ANNOTATION_POINTS: usize = 512;
+
+/// Native host cursor shape transmitted without re-encoding pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorKind {
+    #[default]
+    Arrow,
+    IBeam,
+    Pointer,
+    ResizeNS,
+    ResizeEW,
+    Crosshair,
+    Wait,
+}
+
+impl CursorKind {
+    pub fn as_css_cursor(self) -> &'static str {
+        match self {
+            Self::Arrow => "default",
+            Self::IBeam => "text",
+            Self::Pointer => "pointer",
+            Self::ResizeNS => "ns-resize",
+            Self::ResizeEW => "ew-resize",
+            Self::Crosshair => "crosshair",
+            Self::Wait => "wait",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
@@ -349,6 +380,20 @@ pub enum ControlMessage {
     LockWorkstation,
     RekeyNotice {
         epoch: u64,
+    },
+    CursorShape {
+        kind: CursorKind,
+        visible: bool,
+    },
+    AnnotationStroke {
+        stroke_id: Uuid,
+        color: String,
+        points: Vec<(f32, f32)>,
+        clear: bool,
+    },
+    SelectMonitorMode {
+        all_monitors: bool,
+        monitor_index: u32,
     },
     Ping {
         seq: u64,

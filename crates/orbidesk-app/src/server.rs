@@ -68,6 +68,8 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/sessions/:id/ctrl-alt-del", post(api_ctrl_alt_del))
         .route("/api/sessions/:id/lock-workstation", post(api_lock_workstation))
         .route("/api/sessions/:id/chat", post(api_chat))
+        .route("/api/sessions/:id/annotation", post(api_annotation))
+        .route("/api/sessions/:id/monitor-mode", post(api_monitor_mode))
         .route("/api/sessions/:id/files", get(api_list_files))
         .route("/api/sessions/:id/files/download", post(api_download_file))
         .route(
@@ -658,6 +660,58 @@ async fn api_chat(
 ) -> Response {
     match state.core.send_chat(&id, body.text).await {
         Ok(entry) => Json(entry).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AnnotationBody {
+    #[serde(default = "default_annotation_color")]
+    color: String,
+    #[serde(default)]
+    points: Vec<(f32, f32)>,
+    #[serde(default)]
+    clear: bool,
+}
+
+fn default_annotation_color() -> String {
+    "accent".to_string()
+}
+
+async fn api_annotation(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<AnnotationBody>,
+) -> Response {
+    match state
+        .core
+        .send_annotation(&id, body.color, body.points, body.clear)
+        .await
+    {
+        Ok(stroke_id) => Json(json!({ "ok": true, "stroke_id": stroke_id })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MonitorModeBody {
+    #[serde(default)]
+    all_monitors: bool,
+    #[serde(default)]
+    monitor_index: u32,
+}
+
+async fn api_monitor_mode(
+    State(state): State<ServerState>,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<MonitorModeBody>,
+) -> Response {
+    match state
+        .core
+        .select_monitor_mode(&id, body.all_monitors, body.monitor_index)
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

@@ -7,18 +7,21 @@ import {
   ClipboardCheck,
   ClipboardPaste,
   Download,
+  Eraser,
   EyeOff,
   FileText,
   Folder,
   FolderOpen,
   Globe,
   KeyRound,
+  Layers,
   Lock,
   Maximize2,
   MessageSquare,
   Monitor,
   MoreVertical,
   MousePointerClick,
+  Pencil,
   Power,
   RefreshCw,
   Send,
@@ -88,6 +91,11 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [pausedByVisibility, setPausedByVisibility] = useState(false);
   const [rekeyBusy, setRekeyBusy] = useState(false);
+  const [annotateMode, setAnnotateMode] = useState(false);
+  const [allMonitors, setAllMonitors] = useState(false);
+  const annotCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawingRef = useRef(false);
+  const strokePtsRef = useRef<[number, number][]>([]);
 
   // File Transfer Drawer state
   const [remotePath, setRemotePath] = useState("");
@@ -435,12 +443,37 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
   };
 
   const selectMonitor = async (monitorIndex: number) => {
+    setAllMonitors(false);
     await apiFetch(`/api/sessions/${session.id}/monitor`, {
       method: "POST",
       body: JSON.stringify({ monitor_index: monitorIndex }),
     }).catch(() => undefined);
     setStatusMsg(`Switched to Monitor ${monitorIndex + 1}`);
     await onRefresh();
+  };
+
+  const selectAllMonitors = async () => {
+    const next = !allMonitors;
+    setAllMonitors(next);
+    await apiFetch(`/api/sessions/${session.id}/monitor-mode`, {
+      method: "POST",
+      body: JSON.stringify({ all_monitors: next, monitor_index: session.selected_monitor }),
+    }).catch(() => undefined);
+    setStatusMsg(next ? "All-Monitors overview enabled" : `Monitor ${session.selected_monitor + 1}`);
+    await onRefresh();
+  };
+
+  const clearAnnotations = async () => {
+    const canvas = annotCanvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    await apiFetch(`/api/sessions/${session.id}/annotation`, {
+      method: "POST",
+      body: JSON.stringify({ color: "accent", points: [], clear: true }),
+    }).catch(() => undefined);
+    setStatusMsg("Annotations cleared");
   };
 
   const toggleAudio = async () => {
@@ -824,7 +857,7 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
             <span role="separator" aria-orientation="vertical" />
             <div role="group" aria-label="Remote monitors" className="flex items-center gap-1">
               {session.monitors.map((m) => {
-                const active = session.selected_monitor === m.index;
+                const active = !allMonitors && session.selected_monitor === m.index;
                 return (
                   <Button
                     key={m.index}
@@ -840,6 +873,37 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
                   </Button>
                 );
               })}
+              {session.monitors.length > 1 && (
+                <Button
+                  size="xs"
+                  variant={allMonitors ? "primary" : "secondary"}
+                  aria-pressed={allMonitors}
+                  title="Show all remote monitors"
+                  onClick={() => void selectAllMonitors()}
+                >
+                  <Layers className="w-3 h-3" />
+                  All
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant={annotateMode ? "primary" : "ghost"}
+                aria-pressed={annotateMode}
+                title="Toggle live whiteboard annotations"
+                onClick={() => setAnnotateMode((v) => !v)}
+              >
+                <Pencil className="w-3 h-3" />
+              </Button>
+              {annotateMode && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  title="Clear whiteboard annotations"
+                  onClick={() => void clearAnnotations()}
+                >
+                  <Eraser className="w-3 h-3" />
+                </Button>
+              )}
             </div>
           </>
         )}
@@ -1134,50 +1198,108 @@ export function SessionView({ session, onDisconnect, onRefresh }: SessionViewPro
               </div>
             </div>
           ) : (
-            <canvas
-              ref={canvasRef}
-              width={1280}
-              height={720}
-              tabIndex={0}
-              aria-label={`Remote screen of ${session.display_name}`}
-              onPointerMove={(e) => sendInput({ MouseMove: mapCoords(e) })}
-              onPointerDown={(e) =>
-                sendInput({
-                  MouseButton: {
-                    button: e.button === 2 ? "Right" : e.button === 1 ? "Middle" : "Left",
-                    pressed: true,
-                  },
-                })
-              }
-              onPointerUp={(e) =>
-                sendInput({
-                  MouseButton: {
-                    button: e.button === 2 ? "Right" : e.button === 1 ? "Middle" : "Left",
-                    pressed: false,
-                  },
-                })
-              }
-              onWheel={(e) =>
-                sendInput({
-                  MouseWheel: {
-                    delta_x: Math.round(-e.deltaX),
-                    delta_y: Math.round(-e.deltaY),
-                  },
-                })
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Escape") return;
-                e.preventDefault();
-                sendInput({ Key: { code: e.code || e.key, pressed: true } });
-              }}
-              onKeyUp={(e) => {
-                sendInput({ Key: { code: e.code || e.key, pressed: false } });
-              }}
-              onContextMenu={(e) => e.preventDefault()}
-              className={`bg-[var(--bg-canvas)] border border-[var(--border-muted)] outline-none ${
-                fitMode ? "max-w-full max-h-full w-auto h-auto" : "w-auto h-auto"
-              }`}
-            />
+            <div className="relative inline-flex items-center justify-center max-w-full max-h-full">
+              <canvas
+                ref={canvasRef}
+                width={1280}
+                height={720}
+                tabIndex={0}
+                aria-label={`Remote screen of ${session.display_name}`}
+                onPointerMove={(e) => sendInput({ MouseMove: mapCoords(e) })}
+                onPointerDown={(e) =>
+                  sendInput({
+                    MouseButton: {
+                      button: e.button === 2 ? "Right" : e.button === 1 ? "Middle" : "Left",
+                      pressed: true,
+                    },
+                  })
+                }
+                onPointerUp={(e) =>
+                  sendInput({
+                    MouseButton: {
+                      button: e.button === 2 ? "Right" : e.button === 1 ? "Middle" : "Left",
+                      pressed: false,
+                    },
+                  })
+                }
+                onWheel={(e) =>
+                  sendInput({
+                    MouseWheel: {
+                      delta_x: Math.round(-e.deltaX),
+                      delta_y: Math.round(-e.deltaY),
+                    },
+                  })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") return;
+                  e.preventDefault();
+                  sendInput({ Key: { code: e.code || e.key, pressed: true } });
+                }}
+                onKeyUp={(e) => {
+                  sendInput({ Key: { code: e.code || e.key, pressed: false } });
+                }}
+                onContextMenu={(e) => e.preventDefault()}
+                className={`bg-[var(--bg-canvas)] border border-[var(--border-muted)] outline-none ${
+                  fitMode ? "max-w-full max-h-full w-auto h-auto" : "w-auto h-auto"
+                }`}
+              />
+              {annotateMode && (
+                <canvas
+                  ref={annotCanvasRef}
+                  width={1280}
+                  height={720}
+                  aria-label="Live whiteboard annotation overlay"
+                  onPointerDown={(e) => {
+                    const c = annotCanvasRef.current;
+                    if (!c) return;
+                    const r = c.getBoundingClientRect();
+                    const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+                    const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+                    drawingRef.current = true;
+                    strokePtsRef.current = [[nx, ny]];
+                  }}
+                  onPointerMove={(e) => {
+                    if (!drawingRef.current) return;
+                    const c = annotCanvasRef.current;
+                    const ctx = c?.getContext("2d");
+                    if (!c || !ctx) return;
+                    const r = c.getBoundingClientRect();
+                    const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+                    const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+                    const pts = strokePtsRef.current;
+                    const prev = pts[pts.length - 1];
+                    if (pts.length < 512) pts.push([nx, ny]);
+                    const accent =
+                      getComputedStyle(document.documentElement)
+                        .getPropertyValue("--accent")
+                        .trim() || "currentColor";
+                    ctx.strokeStyle = accent;
+                    ctx.lineWidth = 3;
+                    ctx.lineCap = "round";
+                    ctx.beginPath();
+                    ctx.moveTo(prev[0] * c.width, prev[1] * c.height);
+                    ctx.lineTo(nx * c.width, ny * c.height);
+                    ctx.stroke();
+                  }}
+                  onPointerUp={() => {
+                    if (!drawingRef.current) return;
+                    drawingRef.current = false;
+                    const pts = strokePtsRef.current;
+                    if (pts.length > 1) {
+                      void apiFetch(`/api/sessions/${session.id}/annotation`, {
+                        method: "POST",
+                        body: JSON.stringify({ color: "accent", points: pts, clear: false }),
+                      }).catch(() => undefined);
+                    }
+                    strokePtsRef.current = [];
+                  }}
+                  onPointerLeave={() => {
+                    drawingRef.current = false;
+                  }}
+                  className="absolute inset-0 w-full h-full cursor-crosshair"
+                />
+              )}
+            </div>
           )}
         </div>
 
